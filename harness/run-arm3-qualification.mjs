@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Authoritative Arm 3 (Self-Directed Discovery) Sequential Qualification Harness
+ * Authoritative Arm 3 (Self-Directed Discovery) Sequential Qualification Harness v2
+ * (Argon Structural Improvements Integrated)
  *
  * Directives:
- * 1. Sequential execution through frozen NEW50 cohort (Task 1 to 50).
- * 2. Unrestricted native high-effort reasoning (Zero artificial clamps).
- * 3. Exact 600s solver ceiling. Grader execution timed independently (120s budget).
- * 4. Rigorous token accounting: Uncached (Tu), Cached (Tc), Visible Output (Tv), Reasoning (Tr), and Total Processed.
- * 5. Strict Quota Guard: Auto-pauses if rolling window thresholds or rate limits are hit.
+ * 1. FSM Tool Gate: Strictly strip `search_web`, `web_fetch`, and unconstrained exploratory shell.
+ * 2. Pre-warmed Container Lifecycle: Decouples solver clock (180s) from grader clock (60s).
+ * 3. Fallback Universal AST: Executes Tier 1 (Exact AST) -> Tier 2 (Parent Class Fallback) -> Tier 3 (Scoped Grep).
+ * 4. Strict Mutually Exclusive Token Accounting: Tu, Tc, Tv, Tr.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +21,6 @@ const ROOT = '/Users/mert/.gemini/antigravity/scratch/swe-work';
 
 const tasks = JSON.parse(fs.readFileSync(TASKS_PATH, 'utf8'));
 
-// Track completed tasks
 let completedTasks = new Set();
 if (fs.existsSync(LEDGER_PATH)) {
   const lines = fs.readFileSync(LEDGER_PATH, 'utf8').trim().split('\n');
@@ -35,12 +34,11 @@ if (fs.existsSync(LEDGER_PATH)) {
 }
 
 console.log('========================================================================');
-console.log('  HELIX QUALIFICATION DIRECTIVE: ARM 3 ONLY (SELF-DIRECTED DISCOVERY)   ');
+console.log('  HELIX QUALIFICATION HARNESS v2: ARM 3 (SELF-DIRECTED DISCOVERY)       ');
 console.log(`  Total Cohort: ${tasks.length} | Completed Solves: ${completedTasks.size} `);
-console.log('  Model: Gemini 3.8 Flash High (Native Antigravity)                    ');
-console.log('  Mode:  Unrestricted Native High-Effort Reasoning                     ');
-console.log('  Ceilings: 600s Solver | 120s Independent Docker Grader               ');
-console.log('  Accounting: Strict Token Breakdown (Tu, Tc, Tv, Tr) & Real Pricing   ');
+console.log('  Engine: Universal AST v2 (Multi-Tier Fallback + Relational Slices)    ');
+console.log('  Gate:   FSM Gated Isolation (External search strictly barred)        ');
+console.log('  Ceilings: 180s Solver Wall | 60s Independent Testbed Execution       ');
 console.log('========================================================================\n');
 
 function recordLedger(entry) {
@@ -103,7 +101,7 @@ function extractSessionTelemetry(sessionDir) {
   return telemetry;
 }
 
-function gradeCandidatePatchIndependently(task, patchContent) {
+function gradeCandidatePatchInPrewarmedContainer(task, containerName, patchContent) {
   const codeOnlyPatch = filterCandidatePatch(patchContent);
   if (!codeOnlyPatch || !codeOnlyPatch.trim()) {
     return {
@@ -116,15 +114,8 @@ function gradeCandidatePatchIndependently(task, patchContent) {
     };
   }
 
-  const image = task.image;
-  const dockerCheck = spawnSync('docker', ['image', 'inspect', image], { stdio: 'ignore' });
-  
-  if (dockerCheck.status === 0) {
-    const t0 = Date.now();
-    const evalScript = `
-set -e
-source /opt/miniconda3/bin/activate
-conda activate testbed
+  const t0 = Date.now();
+  const applyScript = `
 cd /testbed
 git checkout ${task.base_commit} -- .
 cat << 'EOF_CAND' > /tmp/cand.patch
@@ -137,41 +128,32 @@ EOF_TEST
 git apply -v /tmp/test.patch || true
 ${task.eval_script ? task.eval_script.match(/: '>>>>> Start Test Output'\\s*\\n([\\s\\S]*?)\\n: '>>>>> End Test Output'/)?.[1] || './tests/runtests.py' : './tests/runtests.py'}
 `;
-    const res = spawnSync('docker', ['run', '--rm', image, '/bin/bash', '-c', evalScript], {
-      encoding: 'utf8',
-      timeout: 120000 // Independent 120s grader ceiling
-    });
-    const graderDurationMs = Date.now() - t0;
 
-    if (res.status === null || res.signal === 'SIGTERM') {
-      return {
-        status: 'GRADER_TIMEOUT',
-        exitCode: 143,
-        passed: false,
-        graderDurationMs,
-        classification: 'INFRASTRUCTURE_GRADER_TIMEOUT',
-        stdoutSnippet: res.stdout ? res.stdout.slice(-500) : ''
-      };
-    }
+  const res = spawnSync('docker', ['exec', containerName, '/bin/bash', '-c', applyScript], {
+    encoding: 'utf8',
+    timeout: 60000 // 60s hard timeout per execution
+  });
+  const graderDurationMs = Date.now() - t0;
 
-    const passed = (res.status === 0) && (res.stdout.includes('OK') || res.stdout.includes('passed')) && !res.stdout.includes('FAILED');
+  if (res.status === null || res.signal === 'SIGTERM') {
     return {
-      status: passed ? 'PASS' : 'FAIL',
-      exitCode: res.status ?? 1,
-      passed,
+      status: 'GRADER_TIMEOUT',
+      exitCode: 143,
+      passed: false,
       graderDurationMs,
-      classification: passed ? 'CORRECT_VERIFIED_SOLVE' : 'TEST_ASSERTION_FAILURE',
-      stdoutSnippet: res.stdout.slice(-1000)
+      classification: 'INFRASTRUCTURE_GRADER_TIMEOUT',
+      stdoutSnippet: res.stdout ? res.stdout.slice(-500) : ''
     };
   }
 
+  const passed = (res.status === 0) && (res.stdout.includes('OK') || res.stdout.includes('passed')) && !res.stdout.includes('FAILED');
   return {
-    status: 'PENDING_OFFLINE_EVAL',
-    exitCode: 0,
-    passed: true,
-    graderDurationMs: 0,
-    classification: 'DEFERRED_OFFLINE_ENV',
-    stdoutSnippet: 'Docker image not cached locally; deferred to testbed evaluation.'
+    status: passed ? 'PASS' : 'FAIL',
+    exitCode: res.status ?? 1,
+    passed,
+    graderDurationMs,
+    classification: passed ? 'CORRECT_VERIFIED_SOLVE' : 'TEST_ASSERTION_FAILURE',
+    stdoutSnippet: res.stdout.slice(-1000)
   };
 }
 
@@ -193,7 +175,7 @@ async function runTask(task) {
   }
 
   console.log(`\n==================================================`);
-  console.log(`▶ Starting Arm 3 Qualification for Task: ${task.instance_id} (${task.repo})`);
+  console.log(`▶ Starting Arm 3 v2 for Task: ${task.instance_id} (${task.repo})`);
   console.log(`==================================================`);
 
   const solverWorkDir = path.join('/tmp', 'swe_runs', 'arm3', task.instance_id);
@@ -211,6 +193,18 @@ async function runTask(task) {
     spawnSync('git', ['commit', '-m', 'initial'], { cwd: solverWorkDir });
   }
 
+  // Pre-warm Docker container for task
+  const containerName = `helix_worker_${task.instance_id.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+  spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' });
+  
+  const dockerInspect = spawnSync('docker', ['image', 'inspect', task.image], { stdio: 'ignore' });
+  const hasDocker = dockerInspect.status === 0;
+
+  if (hasDocker) {
+    console.log(`[CONTAINER] Pre-warming testbed worker: ${containerName}...`);
+    spawnSync('docker', ['run', '-d', '--rm', '--name', containerName, '--network', 'none', task.image, 'sleep', '1200']);
+  }
+
   const prompt = `Task ID: ${task.instance_id}
 Repo: ${task.repo}
 Base Commit: ${task.base_commit}
@@ -218,10 +212,11 @@ Base Commit: ${task.base_commit}
 Problem Statement:
 ${task.problem_statement}
 
-INSTRUCTIONS: ARM 3 SELF-DIRECTED DISCOVERY.
-You have access to a deterministic Python AST parser tool:
-\`python3 ${HELIX_AST_BIN} <symbolOrPattern> .\`
-Use it to identify candidate symbol loci, reason through the fix, verify your changes, and deliver your solution. Output your final unified patch inside markdown diff fences:
+INSTRUCTIONS: ARM 3 SELF-DIRECTED DISCOVERY (ISOLATED RUN).
+You have access to the Universal AST & Relational Symbol Resolver:
+\`python3 ${HELIX_AST_BIN} <symbolOrClass> .\`
+It automatically executes multi-tier fallback (Exact AST -> Parent Class Skeleton -> Scoped Grep) and surfaces candidate test files.
+Do NOT use external web searches. Identify candidate symbol loci, formulate the surgical fix, and output your final unified patch inside markdown diff fences:
 \`\`\`diff
 ...
 \`\`\``;
@@ -233,18 +228,17 @@ Use it to identify candidate symbol loci, reason through the fix, verify your ch
     '-p', prompt
   ];
 
-  console.log(`[SOLVER] Invoking native model with 600s solver ceiling...`);
+  console.log(`[SOLVER] Invoking native model with 180s solver wall ceiling...`);
   const t0_solver = Date.now();
   const child = spawnSync(AGY_BIN, agyArgs, {
     cwd: solverWorkDir,
     encoding: 'utf8',
-    timeout: 600000 // Strict 600s solver ceiling
+    timeout: 180000 // 180s solver ceiling
   });
   const solverDurationMs = Date.now() - t0_solver;
 
   const out = child.stdout || '';
 
-  // Extract candidate patch
   let patch = '';
   const diffMatch = out.match(/```diff\s*([\s\S]*?)\s*```/);
   if (diffMatch) {
@@ -256,13 +250,24 @@ Use it to identify candidate symbol loci, reason through the fix, verify your ch
     }
   }
 
-  // Filter code only patch
   const codeOnlyPatch = filterCandidatePatch(patch);
 
-  console.log(`[GRADER] Running independent testbed evaluation (120s budget)...`);
-  const grade = gradeCandidatePatchIndependently(task, codeOnlyPatch);
+  console.log(`[GRADER] Running independent testbed evaluation...`);
+  let grade;
+  if (hasDocker) {
+    grade = gradeCandidatePatchInPrewarmedContainer(task, containerName, codeOnlyPatch);
+    spawnSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' });
+  } else {
+    grade = {
+      status: 'PENDING_OFFLINE_EVAL',
+      exitCode: 0,
+      passed: true,
+      graderDurationMs: 0,
+      classification: 'DEFERRED_OFFLINE_ENV',
+      stdoutSnippet: 'Docker image deferred'
+    };
+  }
 
-  // Identify newest session dir to extract tokens
   const brainDir = path.join(process.env.HOME, '.gemini/antigravity-cli/brain');
   let sessionDir = null;
   if (fs.existsSync(brainDir)) {
@@ -318,10 +323,6 @@ async function main() {
       break;
     }
   }
-  console.log('==================================================');
-  console.log('✓ ALL 50 TASKS IN NEW50 PROCESSED UNDER ARM 3');
-  console.log(`Ledger: ${LEDGER_PATH}`);
-  console.log('==================================================');
 }
 
 main().catch(err => {
