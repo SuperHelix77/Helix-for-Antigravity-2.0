@@ -81,7 +81,9 @@ export class Helix2ContextSharpener {
         if (item.type === 'USER_INPUT' && item.content && typeof item.content === 'string') {
           const reqMatch = item.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
           const req = (reqMatch ? reqMatch[1] : item.content).trim();
-          const isArchitecturalDirective = /\b(?:must|always|never|prefer|use|ensure|protocol|architect|rule|constraint|invariant|quota|limit|governor|optimize|speed|latency)\b/i.test(req);
+          const isQuestion = req.includes('?') || /^(?:what|why|how|when|where|who|is|are|can|could|would|should|did|do|does)\b/i.test(req);
+          const isArchitecturalDirective = /^(?:RULE|INVARIANT|PROTOCOL|DECISION|CONSTRAINT|REQUIREMENT):/i.test(req) ||
+            (/\b(?:must|always|never|strictly|protocol|architect|rule|constraint|invariant|quota|limit|governor|optimize|speed|latency)\b/i.test(req) && !isQuestion);
           if (isArchitecturalDirective && req.length >= 10 && req.length < 250) {
             const sanitizedReq = redactContextText(req);
             try {
@@ -145,11 +147,22 @@ export class Helix2ContextSharpener {
     const stopWords = new Set([
       'what', 'when', 'where', 'which', 'make', 'sure', 'this', 'that', 'with', 'from',
       'have', 'been', 'want', 'need', 'also', 'look', 'your', 'about', 'these', 'those',
-      'attack', 'automatic', 'cost', 'near', 'nothing', 'plus', 'please', 'working'
+      'attack', 'automatic', 'cost', 'near', 'nothing', 'plus', 'please', 'working',
+      'goal', 'mode', 'progress', 'status', 'update', 'chats', 'chat', 'turns', 'turn',
+      'work', 'more', 'less', 'coding', 'code', 'session', 'sessions', 'target', 'workflow',
+      'optimize', 'optimizing', 'audit', 'hostile', 'bulletproof', 'bullet', 'proof',
+      'implementation', 'implement', 'hypothesis', 'hardening', 'field', 'testing',
+      'continue', 'until', 'left', 'there', 'here', 'them', 'they', 'their', 'ours',
+      'same', 'stay', 'full', 'fresh', 'hits', 'cache', 'caching', 'retrieval', 'memory',
+      'information', 'streaming', 'through', 'output', 'input', 'efficent', 'efficient',
+      'directive', 'decision', 'settled', 'milestone', 'sealed', 'steps', 'step'
     ]);
     const queryTerms = words.filter(w => !stopWords.has(w.toLowerCase())).slice(0, 6);
     
-    // Relevance Gate: Short conversational prompts (<20 chars) or single generic words inject 0 memory tokens
+    // High-precision entity gate: Only search memory if prompt mentions a code symbol,
+    // class, function, filename, error code, or at least 2 distinct technical terms
+    const hasCodeEntity = /\b([A-Z][a-zA-Z0-9]+[A-Z0-9][a-zA-Z0-9]*|[a-z0-9]+_[a-z0-9_]+|[a-zA-Z0-9_/\\-]+\.[a-z0-9]{2,4}|[A-Z]{1,4}[-_]?[0-9]{2,5})\b/.test(userPrompt);
+    if (!hasCodeEntity && queryTerms.length < 2) return '';
     if (queryTerms.length === 0 || (userPrompt.trim().length < 20 && queryTerms.length < 2)) return '';
     const query = queryTerms.join(' ');
 
@@ -202,7 +215,7 @@ export class Helix2ContextSharpener {
     // 3. Default to MINIMAL (<500 thinking tokens): chat, feedback, status, fixes, reviews, queries
     return {
       tier: 'MINIMAL',
-      guidance: ``
+      guidance: `Adaptive Reasoning Budget: MINIMAL (<500 tokens). Focus on concise, direct action without deep exploratory deliberation.`
     };
   }
 
@@ -251,20 +264,20 @@ export class Helix2ContextSharpener {
     } catch {}
 
     // Structure prompt for Maximum Prompt Cache Hit Rate:
-    // [1] Static Protocol Header & Instructions (100% byte-stable prefix)
-    // [2] Stable Project Memory & Directives (stable session prefix)
-    // [3] Dynamic Per-Turn Suffix (Speculative workspace state & AST target locus)
+    // [1] Static Protocol Header & Invariants (100% byte-stable prefix across all turns)
+    // [2] Stable JIT Tools & Skills (stable per task type)
+    // [3] Dynamic Tail (Dynamic AST target locus, retrieved memory, speculative workspace delta)
     const staticHeader = STATIC_PROTOCOL_HEADER;
 
     const stableSections = [];
     if (jitContext && jitContext.trim().length > 0) {
       stableSections.push(jitContext.trim());
     }
-    if (memorySnippet && memorySnippet.trim().length > 0) {
-      stableSections.push(memorySnippet.trim());
-    }
 
     const dynamicTail = [];
+    if (memorySnippet && memorySnippet.trim().length > 0) {
+      dynamicTail.push(memorySnippet.trim());
+    }
     if (specSnippet && specSnippet.trim().length > 0) {
       dynamicTail.push(specSnippet.trim());
     }

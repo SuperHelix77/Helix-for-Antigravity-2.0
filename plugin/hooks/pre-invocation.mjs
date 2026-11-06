@@ -24,15 +24,36 @@ async function main() {
   }
 
   const workspacePaths = input.workspacePaths || [];
-  const workspaceDir = workspacePaths[0] || process.cwd();
+  let workspaceDir = workspacePaths[0] || process.cwd();
   const conversationId = input.conversationId || input.conversation_id || process.env.CONVERSATION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || 'default';
 
-  // Fast direct transcript resolution
+  // Fast direct transcript resolution with active conversation auto-discovery
   const brainDir = path.join(os.homedir(), '.gemini/antigravity/brain');
   let transcriptPath = input.transcriptPath || input.transcript_path;
   if (!transcriptPath && conversationId && conversationId !== 'default') {
     const candidate = path.join(brainDir, conversationId, '.system_generated/logs/transcript.jsonl');
     if (fs.existsSync(candidate)) transcriptPath = candidate;
+  }
+  if (!transcriptPath && fs.existsSync(brainDir)) {
+    try {
+      let latestMtime = 0;
+      const entries = fs.readdirSync(brainDir);
+      for (const e of entries) {
+        if (e.length < 30) continue;
+        const p = path.join(brainDir, e, '.system_generated/logs/transcript.jsonl');
+        try {
+          const stat = fs.statSync(p);
+          if (stat.mtimeMs > latestMtime) {
+            latestMtime = stat.mtimeMs;
+            transcriptPath = p;
+          }
+        } catch {}
+      }
+    } catch {}
+  }
+
+  if ((!workspaceDir || !fs.existsSync(workspaceDir) || workspaceDir === '/') && transcriptPath) {
+    workspaceDir = path.dirname(path.dirname(path.dirname(transcriptPath)));
   }
 
   if (!fs.existsSync(workspaceDir) || !transcriptPath || !fs.existsSync(transcriptPath)) {
