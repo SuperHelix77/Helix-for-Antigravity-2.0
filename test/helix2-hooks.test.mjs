@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +13,7 @@ const postInvocationHook = path.join(root, 'plugin/hooks/post-invocation.mjs');
 const sessionStartHook = path.join(root, 'plugin/hooks/session-start.mjs');
 const stopMonitorHook = path.join(root, 'plugin/hooks/stop-monitor.mjs');
 
-test('pre-tool-use hook wraps verbose commands with Helix lean switch', (t) => {
+test('pre-tool-use hook wraps commands via --b64 Lean Switch and leaves trivial echo untouched', (t) => {
   const res1 = spawnSync(process.execPath, [preToolHook], {
     input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } }),
     encoding: 'utf8'
@@ -19,9 +21,10 @@ test('pre-tool-use hook wraps verbose commands with Helix lean switch', (t) => {
   assert.equal(res1.status, 0);
   const out1 = JSON.parse(res1.stdout);
   assert.equal(out1.decision, 'allow');
-  assert.ok(out1.overwrite?.CommandLine.includes('lean'));
+  assert.ok(out1.overwrite?.CommandLine.includes('helix-fast-lean.mjs'));
+  assert.ok(out1.overwrite?.CommandLine.includes('--b64'));
 
-  // Non-verbose → no overwrite
+  // Trivial echo without operators -> no overwrite
   const res2 = spawnSync(process.execPath, [preToolHook], {
     input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'echo "hello"' } } }),
     encoding: 'utf8'
@@ -32,45 +35,71 @@ test('pre-tool-use hook wraps verbose commands with Helix lean switch', (t) => {
   assert.equal(out2.overwrite, undefined);
 });
 
-test('pre-tool-use hook bounds unbounded read_file to 300 lines (never denies)', (t) => {
+test('pre-tool-use hook bounds unbounded read_file to 200 lines (never denies)', (t) => {
   // Unbounded
   const res = spawnSync(process.execPath, [preToolHook], {
-    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/file.py' } } }),
+    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/nonexistent_large_file.py' } } }),
     encoding: 'utf8'
   });
   assert.equal(res.status, 0);
   const out = JSON.parse(res.stdout);
   assert.equal(out.decision, 'allow');
   assert.equal(out.overwrite?.StartLine, 1);
-  assert.equal(out.overwrite?.EndLine, 300);
+  assert.equal(out.overwrite?.EndLine, 200);
 
-  // Bounded → no overwrite
+  // Bounded -> no overwrite
   const res2 = spawnSync(process.execPath, [preToolHook], {
-    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/file.py', StartLine: 10, EndLine: 50 } } }),
+    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/nonexistent_large_file.py', StartLine: 10, EndLine: 50 } } }),
     encoding: 'utf8'
   });
   const out2 = JSON.parse(res2.stdout);
   assert.equal(out2.decision, 'allow');
   assert.equal(out2.overwrite, undefined);
 
-  // Oversized → bounded
+  // Oversized -> bounded to 201
   const res3 = spawnSync(process.execPath, [preToolHook], {
-    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/file.py', StartLine: 1, EndLine: 800 } } }),
+    input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/some/nonexistent_large_file.py', StartLine: 1, EndLine: 800 } } }),
     encoding: 'utf8'
   });
   const out3 = JSON.parse(res3.stdout);
   assert.equal(out3.decision, 'allow');
-  assert.equal(out3.overwrite?.EndLine, 301);
+  assert.equal(out3.overwrite?.EndLine, 201);
+});
+
+test('pre-tool-use smart Gemini 4 subagent policy preserves pro/self and routes utility to flash', (t) => {
+  const tmpHelix = fs.mkdtempSync(path.join(os.tmpdir(), 'helix-hook-sub-'));
+  t.after(() => fs.rmSync(tmpHelix, { recursive: true, force: true }));
+  const env = { ...process.env, HELIX_HOME: tmpHelix };
+
+  const resPro = spawnSync(process.execPath, [preToolHook], {
+    input: JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'pro' } } }),
+    encoding: 'utf8',
+    env
+  });
+  assert.deepEqual(JSON.parse(resPro.stdout), { decision: 'allow' });
+
+  const resSelf = spawnSync(process.execPath, [preToolHook], {
+    input: JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit' } } }),
+    encoding: 'utf8',
+    env
+  });
+  assert.deepEqual(JSON.parse(resSelf.stdout), { decision: 'allow' });
+
+  const resResearch = spawnSync(process.execPath, [preToolHook], {
+    input: JSON.stringify({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'inherit' } } }),
+    encoding: 'utf8',
+    env
+  });
+  assert.deepEqual(JSON.parse(resResearch.stdout), { decision: 'allow', overwrite: { Model: 'flash' } });
 });
 
 test('pre-tool-use NEVER returns deny (allow only)', (t) => {
-  // read_file, edit_file, run_command, unknown tools → all must be allow
   const tools = [
     { name: 'read_file', args: { Path: '/foo.py' } },
     { name: 'edit_file', args: { Path: '/foo.py', Target: 'x', Replacement: 'y' } },
     { name: 'run_command', args: { CommandLine: 'cat /foo.py' } },
     { name: 'write_file', args: { Path: '/foo.py', Content: 'x' } },
-    { name: 'search_web', args: { query: 'test' } },
+    { name: 'search_web', args: { query: 'test' } }
   ];
 
   for (const toolCall of tools) {
@@ -85,7 +114,6 @@ test('pre-tool-use NEVER returns deny (allow only)', (t) => {
 });
 
 test('post-invocation hook terminates at invocation cap', (t) => {
-  // invocationNum 0 → allow (empty object or no terminationBehavior)
   const res0 = spawnSync(process.execPath, [postInvocationHook], {
     input: JSON.stringify({ invocationNum: 0, conversationId: 'test-hook-cap' }),
     encoding: 'utf8'
@@ -94,7 +122,6 @@ test('post-invocation hook terminates at invocation cap', (t) => {
   const out0 = JSON.parse(res0.stdout);
   assert.notEqual(out0.terminationBehavior, 'terminate', 'invocation 0 should not terminate');
 
-  // invocationNum 1 → TERMINATE
   const res1 = spawnSync(process.execPath, [postInvocationHook], {
     input: JSON.stringify({ invocationNum: 1, conversationId: 'test-hook-cap' }),
     encoding: 'utf8'

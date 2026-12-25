@@ -7,8 +7,7 @@ import { fileURLToPath } from 'node:url';
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const candidateBreakers = [
   path.resolve(currentDir, '../src/helix2-engine-circuit-breaker.mjs'),
-  path.resolve(currentDir, '../../src/helix2-engine-circuit-breaker.mjs'),
-  '/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/src/helix2-engine-circuit-breaker.mjs'
+  path.resolve(currentDir, '../../src/helix2-engine-circuit-breaker.mjs')
 ];
 const breakerPath = candidateBreakers.find(p => fs.existsSync(p)) || candidateBreakers[0];
 

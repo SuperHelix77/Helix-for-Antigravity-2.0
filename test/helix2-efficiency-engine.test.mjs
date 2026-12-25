@@ -121,13 +121,20 @@ test('Efficiency 4: shapeToolResult collapses runs of 3+ blank lines and trims t
 // -----------------------------------------------------------------------------
 // Optimization 5: 3-Phase Structured Thought Scaffold
 // -----------------------------------------------------------------------------
-test('Efficiency 5: Static protocol header pins 3-Phase Thinking Scaffold', () => {
+test('Efficiency 5: Static protocol header pins 3-Phase Thinking Scaffold when enabled, and omits bloat by default', () => {
   const tmpDir = tempDir('thought-scaffold-');
   const sharpener = new Helix2ContextSharpener({ stateDir: tmpDir });
 
-  const ctx = sharpener.shapePreInvocation({
+  const defaultCtx = sharpener.shapePreInvocation({
     workspaceDir: tmpDir,
     latestUserPrompt: 'Fix bug'
+  });
+  assert.equal(defaultCtx, null, 'Default generic prompt with no dynamic context must inject null');
+
+  const ctx = sharpener.shapePreInvocation({
+    workspaceDir: tmpDir,
+    latestUserPrompt: 'Fix bug',
+    includeStaticHeader: true
   });
 
   assert.ok(ctx.includes('[S] (State) → [T] (Target) → [A] (Action)'), 'Header must contain 3-phase thinking scaffold');

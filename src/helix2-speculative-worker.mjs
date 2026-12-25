@@ -99,9 +99,9 @@ export class Helix2SpeculativeWorker {
   }
 
   /**
-   * Launch a background speculative task during PreInvocation while the model is thinking.
+   * Perform safe, zero-spawn in-process pre-flight validation (package.json syntax check).
    */
-  launchSpeculativePreFlight({ workspaceDir, userPrompt, conversationId }) {
+  launchSpeculativePreFlight({ workspaceDir, userPrompt } = {}) {
     if (!workspaceDir || !userPrompt) return null;
 
     const lower = userPrompt.toLowerCase();
@@ -109,26 +109,10 @@ export class Helix2SpeculativeWorker {
     if (!isTestIntent) return null;
 
     try {
-      const specId = conversationId ? conversationId.slice(0, 16) : 'default';
-      const specResultFile = path.join(this.cacheDir, `spec_${specId}.json`);
-
-      // Determine the most targeted speculative command
-      let targetCmd = null;
-      if (fs.existsSync(path.join(workspaceDir, 'package.json'))) {
-        targetCmd = 'node --check package.json';
-      }
-
-      if (!targetCmd) return null;
-
-      // Spawn non-blocking background speculative execution
-      const child = spawn(process.platform === 'win32' ? 'cmd.exe' : '/bin/sh', [process.platform === 'win32' ? '/c' : '-c', targetCmd], {
-        cwd: workspaceDir,
-        detached: true,
-        stdio: 'ignore'
-      });
-      child.unref();
-
-      return { launched: true, command: targetCmd };
+      const pkgPath = path.join(workspaceDir, 'package.json');
+      if (!fs.existsSync(pkgPath)) return null;
+      JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+      return { launched: true, command: 'package.json:validate' };
     } catch {
       return null;
     }

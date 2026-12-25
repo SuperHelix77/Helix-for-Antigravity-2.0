@@ -34,16 +34,23 @@ node bin/helix.mjs install
 ```
 
 This automatically configures your Antigravity environment:
-1. **Desktop App Plugin**: `~/.gemini/config/plugins/helix/plugin.json` (connects into `/Applications/Antigravity.app`)
-2. **PreInvocation Lifecycle Hook**: `~/.gemini/config/plugins/helix/hooks/pre-invocation.mjs` (inlines verified crash loci into conversation prompts in <5ms before model generation)
-3. **MCP Tool Schemas**: `~/.gemini/antigravity/mcp/helix/` (`ast_inspect.json`, `context.json`, `goal.json`, `memory.json`)
+1. **Desktop App Plugin**: `~/.gemini/config/plugins/helix/plugin.json` (v2.4.0, connects into `/Applications/Antigravity.app`)
+2. **5 Lifecycle Hooks (`hooks.json`)**:
+   - `SessionStart`: Initializes SQLite telemetry tables, auto-heals the local daemon across reboots, and compacts oversized cold transcripts.
+   - `PreInvocation`: Injects verified Universal AST v3 loci, delta-gated git working-tree summaries, echo-free SQLite memory, and one-shot mid-turn syntax/skeleton/web-dedup signals (`{}` zero-token mid-turn default).
+   - `PreToolUse`: Compiled native C binary (`~/.gemini/config/plugins/helix/bin/pre_tool_use`, Node fallback) enforcing `9.2 KB` byte-density `read_file` bounds, sliding-window overlap trimming, deterministic shell flag tightening + `--b64` Lean Switch wrapping, `search_web` dedup, and compact `browser`/`research`/`swarm` contracts.
+   - `PostToolUse`: Multi-language local syntax pre-flight, `mtime` read cache + invalidation, one-shot Remaining-File AST / `SKILL.md` Section Map generation, and 64 KB mid-session transcript compaction.
+   - `Stop`: Honest per-step SQLite token audit ledger and chunk-synced transcript compaction.
+3. **MCP Tool Schemas**: `~/.gemini/antigravity/mcp/helix_helix/` (`ast_inspect.json`, `context.json`, `goal.json`, `memory.json`, `instructions.md`)
 4. **Agent Execution Protocol**: `~/.gemini/config/plugins/helix/rules/AGENTS.md`
 5. **Context Skill**: `~/.gemini/config/plugins/helix/skills/helixcontext/SKILL.md`
 6. **CLI Executable**: Symlinked to `~/.gemini/antigravity/bin/helix`
 
-To verify installation in Antigravity:
+To verify installation and inspect live savings in Antigravity:
 ```sh
-node bin/helix.mjs status
+~/.gemini/antigravity/bin/helix doctor
+~/.gemini/antigravity/bin/helix stats
+~/.gemini/antigravity/bin/helix skeleton src/helix-lean-switch.mjs
 ```
 
 ## Legacy Codex Registration (Optional)

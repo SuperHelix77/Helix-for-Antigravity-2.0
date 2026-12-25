@@ -26,11 +26,13 @@ test('Surface 1: Static protocol header prefix is 100% byte-identical across mul
   // Create two distinct calls
   const ctx1 = sharpener.shapePreInvocation({
     workspaceDir: tmpDir,
-    latestUserPrompt: 'What is the status?'
+    latestUserPrompt: 'What is the status?',
+    includeStaticHeader: true
   });
   const ctx2 = sharpener.shapePreInvocation({
     workspaceDir: tmpDir,
-    latestUserPrompt: 'What is the status?'
+    latestUserPrompt: 'What is the status?',
+    includeStaticHeader: true
   });
 
   assert.ok(ctx1, 'Context 1 must be generated');

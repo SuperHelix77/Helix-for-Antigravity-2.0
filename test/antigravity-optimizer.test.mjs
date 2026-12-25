@@ -22,7 +22,7 @@ test('RequestOptimizer supports Gemini, Claude, and Antigravity models with fast
     input.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Checked step.' }] });
   }
 
-  for (const model of ['gemini-3.8-flash', 'claude-3-7-sonnet', 'antigravity']) {
+  for (const model of ['gemini-3.8-flash', 'gemini-4.0-pro', 'gemini-4-flash', 'Orchestrator (Neon)', 'claude-3-7-sonnet', 'antigravity']) {
     const payload = {
       model,
       reasoning: { effort: 'high' },

@@ -10,14 +10,17 @@
  * 4. Strict Mutually Exclusive Token Accounting: Tu, Tc, Tv, Tr.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const TASKS_PATH = '/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/vault/new50-tasks-full.json';
-const LEDGER_PATH = '/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/benchmarks/arm3-empirical-ledger.jsonl';
-const AGY_BIN = '/Users/mert/.local/bin/agy';
-const HELIX_AST_BIN = '/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/bin/helix-ast.py';
-const ROOT = '/Users/mert/.gemini/antigravity/scratch/swe-work';
+const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const TASKS_PATH = process.env.HELIX_TASKS_PATH || path.join(REPO_ROOT, 'vault/new50-tasks-full.json');
+const LEDGER_PATH = process.env.HELIX_LEDGER_PATH || path.join(REPO_ROOT, 'benchmarks/arm3-empirical-ledger.jsonl');
+const AGY_BIN = process.env.AGY_BIN || path.join(os.homedir(), '.local/bin/agy');
+const HELIX_AST_BIN = path.join(REPO_ROOT, 'bin/helix-ast.py');
+const ROOT = process.env.HELIX_SWE_WORK_DIR || path.join(path.dirname(REPO_ROOT), 'swe-work');
 
 const tasks = JSON.parse(fs.readFileSync(TASKS_PATH, 'utf8'));
 

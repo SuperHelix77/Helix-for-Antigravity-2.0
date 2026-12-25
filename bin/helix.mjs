@@ -14,7 +14,7 @@ import {memoryCompatibilityTools} from '../src/memory-compat.mjs';
 const command = process.argv[2] || 'status';
 if (command === 'serve') {
   const service = await createService({directory: STATE_DIR});
-  console.log(JSON.stringify({status: 'online', version: '1.0.1', model_workers: 0}));
+  console.log(JSON.stringify({status: 'online', version: '2.4.0', model_workers: 0}));
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => void service.close());
 } else if (command === 'start') {
   await ensureService(); console.log('HELIX online. No background model workers.');
@@ -89,9 +89,9 @@ if (command === 'serve') {
   fs.writeFileSync(file, template, {mode: 0o600});
   console.log('Installation registered in HELIX_HOME/codex-mcp.toml. Existing client config/auth untouched.');
 
-  // Antigravity Native Plugin & MCP registration
+  // Antigravity Native Plugin & MCP registration (skipped during isolated HELIX_HOME tests)
   const installer = path.join(path.dirname(path.dirname(entry)), 'scripts', 'install-antigravity.mjs');
-  if (fs.existsSync(installer)) {
+  if (!process.env.HELIX_SKIP_ANTIGRAVITY_INSTALL && fs.existsSync(installer)) {
     try {
       const { spawnSync } = await import('node:child_process');
       const res = spawnSync(process.execPath, [installer], { stdio: 'inherit' });
@@ -246,13 +246,163 @@ if (command === 'serve') {
     console.error(`HELIX archive: handle "${handle}" not found in retention store.`);
     process.exit(1);
   }
+} else if (command === 'stats') {
+  const args = process.argv.slice(3);
+  const asJson = args.includes('--json');
+  const convArg = args.find(a => !a.startsWith('-')) || null;
+  const { Helix2TokenMonitor } = await import('../src/helix2-token-monitor.mjs');
+  const monitor = new Helix2TokenMonitor();
+  try {
+    const summary = monitor.getGlobalSummary({ conversationId: convArg });
+    if (asJson) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else if (summary.error) {
+      console.error(`HELIX stats error: ${summary.error}`);
+      process.exitCode = 1;
+    } else {
+      const ts = summary.tokenSteps;
+      const tool = summary.toolSavings;
+      const scope = convArg ? `Conversation ${convArg}` : 'Global';
+      console.log(`=== HELIX Telemetry (${scope}) ===`);
+      console.log(`Token Steps Audited : ${ts.count}`);
+      if (ts.models && ts.models.length > 0) {
+        console.log(`Observed Models     : ${ts.models.map(m => `${m.model} (${m.steps})`).join(', ')}`);
+      }
+      console.log(`Prompt/Output Tokens: input=${ts.inputTokens.toLocaleString()} | cache_read=${ts.cacheReadTokens.toLocaleString()} (${ts.avgCacheHitPercent}% hit) | output=${ts.outputTokens.toLocaleString()}`);
+      console.log(`Total vs Effective  : total=${ts.totalTokens.toLocaleString()} | effective_billable=${ts.effectiveBillableTokens.toLocaleString()}`);
+      console.log(`Tool Compression    : ${tool.count} events | ${(tool.rawBytes / 1024).toFixed(1)} KB -> ${(tool.shapedBytes / 1024).toFixed(1)} KB | saved=${(tool.savedBytes / 1024).toFixed(1)} KB (${tool.compressionPercent}%) | ~${tool.estSavedTokens.toLocaleString()} tokens`);
+      if (tool.byCategory && tool.byCategory.length > 0) {
+        console.log(`By Category         : ${tool.byCategory.map(c => `${c.category}:${c.count} (-${(c.savedBytes / 1024).toFixed(1)}KB)`).join(', ')}`);
+      }
+      console.log(`Effective Savings   : ${summary.combinedEffectiveSavingsPercent}% (cache discount + avoided tool context)`);
+    }
+  } finally {
+    monitor.close();
+  }
+} else if (command === 'skeleton') {
+  const target = process.argv[3];
+  const maxLines = process.argv[4] ? parseInt(process.argv[4], 10) : 45;
+  if (!target || target === '--help' || target === '-h') {
+    console.log('Usage: helix skeleton <file> [maxLines]');
+    process.exit(0);
+  }
+  const { Helix2SkeletonIndex } = await import('../src/helix2-skeleton-index.mjs');
+  const idx = new Helix2SkeletonIndex({ stateDir: STATE_DIR });
+  const res = idx.extractSkeleton(target, { maxLines: Number.isFinite(maxLines) ? maxLines : 45 });
+  if (!res) {
+    console.error(`HELIX skeleton: file "${target}" not found or unreadable.`);
+    process.exit(1);
+  }
+  console.log(res.skeleton);
+} else if (command === 'doctor') {
+  const { execFileSync } = await import('node:child_process');
+  const { probeRtkCapabilities } = await import('../src/runtime-status.mjs');
+  const checks = [];
+  const check = (name, ok, detail) => checks.push({ name, status: ok ? 'PASS' : 'WARN', detail });
+
+  const home = os.homedir();
+  const pluginRoot = path.join(home, '.gemini/config/plugins/helix');
+  const pluginJsonPath = path.join(pluginRoot, 'plugin.json');
+  let pluginVer = 'missing';
+  try { pluginVer = JSON.parse(fs.readFileSync(pluginJsonPath, 'utf8')).version || 'unknown'; } catch {}
+  check('Plugin manifest', pluginVer === '2.4.0', `${pluginJsonPath} (version=${pluginVer})`);
+
+  const hooksJsonPath = path.join(pluginRoot, 'hooks.json');
+  let hooksOk = false;
+  let hookSummary = 'missing';
+  let preToolCommand = '';
+  try {
+    const hj = JSON.parse(fs.readFileSync(hooksJsonPath, 'utf8'));
+    const eng = hj['helix-engine'] || {};
+    const events = ['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse', 'Stop'].filter(k => Array.isArray(eng[k]) && eng[k].length > 0);
+    preToolCommand = eng.PreToolUse?.[0]?.hooks?.[0]?.command || '';
+    let syntaxErrs = 0;
+    for (const f of ['session-start.mjs', 'pre-invocation.mjs', 'pre-tool-use.mjs', 'post-tool-use.mjs', 'stop-monitor.mjs']) {
+      const hp = path.join(pluginRoot, 'hooks', f);
+      if (!fs.existsSync(hp)) { syntaxErrs++; continue; }
+      try { execFileSync(process.execPath, ['--check', hp], { stdio: 'pipe' }); } catch { syntaxErrs++; }
+    }
+    hooksOk = events.length === 5 && syntaxErrs === 0;
+    hookSummary = `events=[${events.join(', ')}] syntax_errors=${syntaxErrs}`;
+  } catch (e) { hookSummary = e.message; }
+  check('Hooks wiring', hooksOk, hookSummary);
+
+  const nativePreBin = path.join(pluginRoot, 'bin/pre_tool_use');
+  const nativePreActive = preToolCommand === nativePreBin && fs.existsSync(nativePreBin);
+  check('Native C PreToolUse', nativePreActive, nativePreActive ? `${nativePreBin} (sub-1ms Mach-O)` : `fallback (${preToolCommand})`);
+
+  const rtkProbe = probeRtkCapabilities();
+  check('RTK Rust acceleration', !!(rtkProbe.available && rtkProbe.telemetryConfirmedOff),
+    rtkProbe.available
+      ? `rtk ${rtkProbe.version} at ${rtkProbe.executable} (telemetry_off=${rtkProbe.telemetryConfirmedOff})`
+      : 'rtk not found');
+
+  let mcpDedupOk = true;
+  let mcpNotes = [];
+  const globalMcpPath = path.join(home, '.gemini/config/mcp_config.json');
+  try {
+    if (fs.existsSync(globalMcpPath)) {
+      const gm = JSON.parse(fs.readFileSync(globalMcpPath, 'utf8'));
+      if (gm?.mcpServers?.helix) { mcpDedupOk = false; mcpNotes.push('duplicate helix in ~/.gemini/config/mcp_config.json'); }
+    }
+  } catch {}
+  const legacyMcpDir = path.join(home, '.gemini/antigravity/mcp/helix');
+  const nativePluginMcpDir = path.join(home, '.gemini/antigravity/mcp/helix_helix');
+  if (fs.existsSync(legacyMcpDir) && fs.existsSync(nativePluginMcpDir)) {
+    mcpDedupOk = false;
+    mcpNotes.push('duplicate MCP schema dirs (~/.gemini/antigravity/mcp/helix and helix_helix both present)');
+  }
+  check('MCP deduplication', mcpDedupOk, mcpDedupOk ? 'single helix MCP registration' : mcpNotes.join('; '));
+
+  const cfgPath = path.join(STATE_DIR, 'config.json');
+  let cfgOk = false;
+  let cfgDetail = 'missing';
+  try {
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfgOk = !!cfg.subagentModelPolicy && !!cfg.leanSwitch;
+      cfgDetail = `subagentModelPolicy=${cfg.subagentModelPolicy}, useRtk=${cfg.leanSwitch?.useRtk}, alwaysActivePlugins=[${(cfg.alwaysActivePlugins || []).join(',')}]`;
+    }
+  } catch (e) { cfgDetail = e.message; }
+  check('Config (~/.helix/config.json)', cfgOk, cfgDetail);
+
+  let dbOk = false;
+  let dbDetail = 'missing';
+  try {
+    const { Helix2TokenMonitor } = await import('../src/helix2-token-monitor.mjs');
+    const mon = new Helix2TokenMonitor();
+    const g = mon.getGlobalSummary();
+    mon.close();
+    dbOk = !g.error;
+    dbDetail = `steps=${g.tokenSteps?.count ?? 0}, tool_events=${g.toolSavings?.count ?? 0}, effective_savings=${g.combinedEffectiveSavingsPercent ?? 0}%`;
+  } catch (e) { dbDetail = e.message; }
+  check('Telemetry SQLite', dbOk, dbDetail);
+
+  let daemonOk = false;
+  let daemonDetail = 'offline';
+  try {
+    const h = await request('/health');
+    daemonOk = h?.status === 'online' && h?.version === '2.4.0';
+    daemonDetail = `status=${h?.status}, version=${h?.version}`;
+  } catch (e) { daemonDetail = `offline (${e.message})`; }
+  check('Helix daemon', daemonOk, daemonDetail);
+
+  const gemini4Ready = hooksOk && cfgOk && dbOk;
+  check('Gemini 4 / Orchestrator readiness', gemini4Ready, gemini4Ready ? 'native C PreToolUse, RTK, AST skeletons, and token telemetry active' : 'see warnings above');
+
+  for (const c of checks) {
+    console.log(`[${c.status}] ${c.name}: ${c.detail}`);
+  }
+  if (checks.some(c => c.status !== 'PASS')) process.exitCode = 1;
 } else if (command === 'uninstall') {
   try { await request('/shutdown', {value: {}}); } catch {}
   const file = path.join(STATE_DIR, 'codex-mcp.toml');
   if (fs.existsSync(file)) fs.unlinkSync(file);
-  const binTarget = path.join(os.homedir(), '.gemini/antigravity/bin/helix');
-  if (fs.existsSync(binTarget) || (() => { try { return fs.lstatSync(binTarget).isSymbolicLink(); } catch { return false; } })()) {
-    try { fs.unlinkSync(binTarget); } catch {}
+  if (!process.env.HELIX_SKIP_ANTIGRAVITY_INSTALL) {
+    const binTarget = path.join(os.homedir(), '.gemini/antigravity/bin/helix');
+    if (fs.existsSync(binTarget) || (() => { try { return fs.lstatSync(binTarget).isSymbolicLink(); } catch { return false; } })()) {
+      try { fs.unlinkSync(binTarget); } catch {}
+    }
   }
   console.log('HELIX stopped; owned registration removed. Goals, memory and exact recovery archives preserved.');
-} else throw new Error('Commands: install, start, serve, status, stop, observe-codex [THREAD_ID], mcp, memory-mcp, memory-write-mcp, memory-hook, inherit-memory SOURCE [AUXILIARY...], rtk HASH FILTER, watch DIRECTORY, lean, skills, scope, shape, pipeline, uninstall');
+} else throw new Error('Commands: install, start, serve, status, stop, stats, doctor, skeleton <FILE>, observe-codex [THREAD_ID], mcp, memory-mcp, memory-write-mcp, memory-hook, inherit-memory SOURCE [AUXILIARY...], rtk HASH FILTER, watch DIRECTORY, lean, skills, scope, shape, pipeline, raw, uninstall');

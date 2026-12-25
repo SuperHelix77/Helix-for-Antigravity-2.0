@@ -2,12 +2,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
+const BRACE_LANG_EXTS = new Set([
+  '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx',
+  '.go', '.rs', '.swift', '.java', '.kt',
+  '.c', '.h', '.cpp', '.cc', '.cxx', '.hpp', '.hh',
+  '.m', '.mm', '.metal'
+]);
+
 /**
  * Helix2AstIndexer
- * 
+ *
  * Provides surgical symbol-level inspection rather than reading 400-line blocks.
- * Extracts function, class, and method definitions with signature, docstring,
- * and body without pulling the entire file into conversation context.
+ * Extracts function, class, kernel, and method definitions across Python, JS/TS,
+ * Go, Rust, Swift, C/C++, Objective-C++, and Metal with mtime caching.
  */
 export class Helix2AstIndexer {
   constructor({ maxCacheEntries = 250 } = {}) {
@@ -15,10 +22,6 @@ export class Helix2AstIndexer {
     this.maxCacheEntries = maxCacheEntries;
   }
 
-  /**
-   * Extracts a specific symbol (class, function, or method) from a file.
-   * Leverages in-memory mtime caching for 0.01ms symbol resolution.
-   */
   extractSymbol(filePath, symbolName) {
     if (!fs.existsSync(filePath)) {
       throw new Error(`File does not exist: ${filePath}`);
@@ -36,10 +39,9 @@ export class Helix2AstIndexer {
     let result = null;
     if (ext === '.py') {
       result = this.#extractPythonSymbol(content, symbolName, filePath);
-    } else if (['.js', '.mjs', '.cjs', '.ts'].includes(ext)) {
-      result = this.#extractJsSymbol(content, symbolName, filePath);
+    } else if (BRACE_LANG_EXTS.has(ext)) {
+      result = this.#extractBraceSymbol(content, symbolName, filePath);
     } else {
-      // Fallback: literal search
       result = this.#extractGenericSymbol(content, symbolName, filePath);
     }
 
@@ -52,39 +54,31 @@ export class Helix2AstIndexer {
     return result;
   }
 
-  /**
-   * Surgical Python symbol extraction using structural indentation parsing.
-   */
   #extractPythonSymbol(content, symbolName, filePath) {
     const lines = content.split('\n');
-    const targetRegex = new RegExp(`^(?:async\\s+)?(?:def|class)\\s+${symbolName}\\b`);
-    
+    const bare = symbolName.split('.').pop();
     let startLine = -1;
     let baseIndent = 0;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const match = line.match(/^(\s*)(?:async\s+)?(?:def|class)\s+([a-zA-Z0-9_]+)\b/);
-      if (match && match[2] === symbolName) {
+      if (match && match[2] === bare) {
         startLine = i;
         baseIndent = match[1].length;
         break;
       }
     }
 
-    if (startLine === -1) {
-      return null;
-    }
+    if (startLine === -1) return null;
 
-    // Determine symbol end line based on indentation
     let endLine = startLine;
     for (let i = startLine + 1; i < lines.length; i++) {
       const line = lines[i];
-      if (line.trim() === '') continue; // Skip blank lines inside body
+      if (line.trim() === '') continue;
 
       const currentIndent = line.search(/\S/);
       if (currentIndent !== -1 && currentIndent <= baseIndent) {
-        // Indentation returned to base level or lower -> end of symbol
         break;
       }
       endLine = i;
@@ -104,42 +98,60 @@ export class Helix2AstIndexer {
     };
   }
 
-  /**
-   * Surgical JS/TS symbol extraction using brace-depth parsing.
-   */
-  #extractJsSymbol(content, symbolName, filePath) {
+  #extractBraceSymbol(content, symbolName, filePath) {
     const lines = content.split('\n');
+    const bare = symbolName.split('.').pop().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     let startLine = -1;
+    let isObjcContainer = false;
+
+    const kwDecl = new RegExp(`(?:function|class|interface|struct|enum|type|trait|impl|protocol|actor|func|fn|const|let|var|export|@(?:interface|implementation|protocol))\\s+${bare}\\b`);
+    const fnOrMethodDecl = new RegExp(`(?:^|[\\s*&:])${bare}\\s*\\(`);
+    const objcMethodDecl = new RegExp(`^\\s*[-+]\\s*\\([^)]+\\)\\s*${bare}\\b`);
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (new RegExp(`(?:function|class|const|let|var|export)\\s+${symbolName}\\b`).test(line) ||
-          new RegExp(`^\\s*${symbolName}\\s*\\([^)]*\\)\\s*\\{`).test(line)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+      if (kwDecl.test(line) || objcMethodDecl.test(line)) {
+        startLine = i;
+        isObjcContainer = /^@(?:interface|implementation|protocol)\b/.test(trimmed);
+        break;
+      }
+      if (fnOrMethodDecl.test(line) && (line.includes('{') || (lines[i + 1] || '').includes('{'))) {
         startLine = i;
         break;
       }
     }
 
-    if (startLine === -1) return null;
+    if (startLine === -1) {
+      return this.#extractGenericSymbol(content, symbolName, filePath);
+    }
 
     let endLine = startLine;
-    let openBraces = 0;
-    let foundFirstBrace = false;
-
-    for (let i = startLine; i < lines.length; i++) {
-      const line = lines[i];
-      for (const char of line) {
-        if (char === '{') {
-          openBraces++;
-          foundFirstBrace = true;
-        } else if (char === '}') {
-          openBraces--;
-        }
+    if (isObjcContainer) {
+      for (let i = startLine + 1; i < lines.length; i++) {
+        endLine = i;
+        if (/^\s*@end\b/.test(lines[i])) break;
       }
-
-      endLine = i;
-      if (foundFirstBrace && openBraces <= 0) {
-        break;
+    } else {
+      let openBraces = 0;
+      let foundFirstBrace = false;
+      for (let i = startLine; i < lines.length; i++) {
+        const line = lines[i];
+        for (let k = 0; k < line.length; k++) {
+          const char = line[k];
+          if (char === '/' && line[k + 1] === '/') break;
+          if (char === '{') {
+            openBraces++;
+            foundFirstBrace = true;
+          } else if (char === '}') {
+            openBraces--;
+          }
+        }
+        endLine = i;
+        if (foundFirstBrace && openBraces <= 0) {
+          break;
+        }
       }
     }
 
@@ -159,7 +171,8 @@ export class Helix2AstIndexer {
 
   #extractGenericSymbol(content, symbolName, filePath) {
     const lines = content.split('\n');
-    const index = lines.findIndex(l => l.includes(symbolName));
+    const bare = symbolName.split('.').pop();
+    const index = lines.findIndex(l => l.includes(bare));
     if (index === -1) return null;
 
     const start = Math.max(0, index - 2);

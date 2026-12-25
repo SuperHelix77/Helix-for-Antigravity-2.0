@@ -59,7 +59,7 @@ test('installer is idempotent and never touches the client config/auth; uninstal
   const directory = fixture(t), client = path.join(directory, 'codex'); fs.mkdirSync(client);
   fs.writeFileSync(path.join(client, 'config.toml'), 'model="unchanged"\n');
   fs.writeFileSync(path.join(client, 'auth.json'), '{"private":"not-read"}');
-  const env = {...process.env, HELIX_HOME: path.join(directory, 'helix'), CODEX_HOME: client};
+  const env = {...process.env, HELIX_HOME: path.join(directory, 'helix'), CODEX_HOME: client, HELIX_SKIP_ANTIGRAVITY_INSTALL: '1'};
   const cli = action => spawnSync(process.execPath, ['bin/helix.mjs', action], {cwd: root, env, encoding: 'utf8'});
   assert.equal(cli('install').status, 0); assert.equal(cli('install').status, 0);
   const archive = path.join(env.HELIX_HOME, 'keep-original'); fs.writeFileSync(archive, 'exact');

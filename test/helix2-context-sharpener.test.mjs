@@ -43,7 +43,7 @@ test('Helix2ContextSharpener evacuates context to SQLite memory and retrieves sh
   assert.ok(retrieved.includes('[HELIX MEMORY (<25 tok)]'), 'Should format memory header');
   assert.ok(retrieved.includes('latency'), 'Should contain the evacuated directive');
 
-  // 3. Shape PreInvocation
+  // 3. Shape PreInvocation (default zero-bloat omits static header, keeps sharp memory)
   const shaped = sharpener.shapePreInvocation({
     workspaceDir: tmpDir,
     transcriptPath,
@@ -51,8 +51,17 @@ test('Helix2ContextSharpener evacuates context to SQLite memory and retrieves sh
     latestUserPrompt: 'What was the latency optimization?'
   });
 
-  assert.ok(shaped.includes('[HELIX 2.0 PROTOCOL ACTIVATED - ZERO-BLOAT EPHEMERAL CONTEXT]'));
+  assert.ok(!shaped.includes('[HELIX 2.0 PROTOCOL ACTIVATED'), 'Default zero-bloat must omit static header');
   assert.ok(shaped.includes('latency'));
+
+  const shapedWithHeader = sharpener.shapePreInvocation({
+    workspaceDir: tmpDir,
+    transcriptPath,
+    conversationId: 'test-convo-123',
+    latestUserPrompt: 'What was the latency optimization?',
+    includeStaticHeader: true
+  });
+  assert.ok(shapedWithHeader.includes('[HELIX 2.0 PROTOCOL ACTIVATED - ZERO-BLOAT EPHEMERAL CONTEXT]'));
 
   // 4. Test automated task complexity classification
   const c1 = sharpener.classifyTaskComplexity({ userPrompt: 'sitrep?' });

@@ -4,25 +4,37 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node /Users/mert/.gemini/config/plugins/helix/hooks/session-start.mjs",
+        "command": "node ~/.gemini/config/plugins/helix/hooks/session-start.mjs",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node /Users/mert/.gemini/config/plugins/helix/hooks/pre-invocation.mjs",
+        "command": "node ~/.gemini/config/plugins/helix/hooks/pre-invocation.mjs",
         "timeout": 10
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|read_file|invoke_subagent",
+        "matcher": "run_command|read_file|invoke_subagent|search_web|swarm",
         "hooks": [
           {
             "type": "command",
-            "command": "node /Users/mert/.gemini/config/plugins/helix/hooks/pre-tool-use.mjs",
-            "timeout": 10
+            "command": "~/.gemini/config/plugins/helix/bin/pre_tool_use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|edit_file|write_file|search_web",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ~/.gemini/config/plugins/helix/hooks/post-tool-use.mjs",
+            "timeout": 5
           }
         ]
       }
@@ -30,7 +42,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "node /Users/mert/.gemini/config/plugins/helix/hooks/stop-monitor.mjs",
+        "command": "node ~/.gemini/config/plugins/helix/hooks/stop-monitor.mjs",
         "timeout": 10
       }
     ]

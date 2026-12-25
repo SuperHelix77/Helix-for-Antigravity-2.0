@@ -14,6 +14,8 @@ import {ModelState} from './model-state.mjs';
 import {MemoryCompatibility, callMemoryCompatibility, memoryCompatibilityTools} from './memory-compat.mjs';
 import {NativeCodexActivity, nativeActivityScope} from './native-codex-activity.mjs';
 import {extractTargetContext} from './helix2-ast-inliner.mjs';
+import {Helix2TokenMonitor} from './helix2-token-monitor.mjs';
+import {Helix2SkeletonIndex} from './helix2-skeleton-index.mjs';
 
 const json = (res, status, value) => { res.writeHead(status, {'content-type': 'application/json', 'cache-control': 'no-store'}); res.end(JSON.stringify(value)); };
 async function body(req, limit = 1024 * 1024) {
@@ -63,6 +65,7 @@ export async function createService({directory, port = 0, upstream = process.env
     catch { emit({kind: 'monitor', action: 'native-activity', status: 'unavailable'}); }
   }
   memory = new DeterministicMemory(directory);
+  const skeletonIndex = new Helix2SkeletonIndex({stateDir: directory});
   core = coreFactory(directory, emit);
   proxy = upstream ? createOpenAIProxy({directory, upstream, fetchImpl, event: emit, counters, optimizerOptions, modelState}) : null;
   const bridgeConfig = path.join(directory, 'memory-bridge.json');
@@ -101,7 +104,8 @@ export async function createService({directory, port = 0, upstream = process.env
             problem: { type: 'string', description: 'Error message, traceback, or problem statement' },
             file: { type: 'string', description: 'Relative path to target source file' },
             symbol: { type: 'string', description: 'Symbol name (function or class)' },
-            source: { type: 'string', description: 'Project or workspace directory (defaults to cwd)' }
+            source: { type: 'string', description: 'Project or workspace directory (defaults to cwd)' },
+            mode: { type: 'string', enum: ['auto', 'skeleton', 'symbol'], description: 'Optional inspection mode' }
           },
           additionalProperties: false
         }
@@ -163,16 +167,24 @@ export async function createService({directory, port = 0, upstream = process.env
             if (fs.existsSync(full)) {
               const content = fs.readFileSync(full, 'utf8');
               const lines = content.split('\n');
-              let start = 0, end = Math.min(lines.length, 60);
-              if (args.symbol) {
-                const sym = args.symbol.split('.').pop();
-                const idx = lines.findIndex(l => l.trim().startsWith(`def ${sym}(`) || l.trim().startsWith(`class ${sym}(`) || l.trim().startsWith(`class ${sym}:`));
-                if (idx !== -1) {
-                  start = Math.max(0, idx - 2);
-                  end = Math.min(lines.length, idx + 45);
-                }
+              if (args.mode === 'skeleton' || (!args.symbol && lines.length > 60)) {
+                const sk = skeletonIndex.extractSkeleton(full, {maxLines: 45});
+                if (sk && sk.skeleton) snippet = sk.skeleton;
               }
-              snippet = lines.slice(start, end).map((l, i) => `${start + i + 1}: ${l}`).join('\n');
+              if (!snippet) {
+                let start = 0, end = Math.min(lines.length, 60);
+                if (args.symbol) {
+                  const sym = args.symbol.split('.').pop();
+                  const symEscaped = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                  const symRe = new RegExp(`^(?:export\\s+(?:default\\s+)?)?(?:async\\s+)?(?:def|class|function|const|let|var|func|pub\\s+fn|fn)\\s+(?:\\([^)]*\\)\\s+)?${symEscaped}\\b`);
+                  const idx = lines.findIndex(l => symRe.test(l.trim()));
+                  if (idx !== -1) {
+                    start = Math.max(0, idx - 2);
+                    end = Math.min(lines.length, idx + 45);
+                  }
+                }
+                snippet = lines.slice(start, end).map((l, i) => `${start + i + 1}: ${l}`).join('\n');
+              }
             }
           } catch (e) {}
         }
@@ -194,11 +206,23 @@ export async function createService({directory, port = 0, upstream = process.env
       .map(r => ({...r, project: path.basename(r.project), objective: r.objective.slice(0, 240), stored_only: true})); }
     finally { db.close(); }
   }
+  function getLiveTelemetry() {
+    let monitor;
+    try {
+      monitor = new Helix2TokenMonitor({ directory });
+      return monitor.getGlobalSummary();
+    } catch {
+      return null;
+    } finally {
+      try { monitor?.close(); } catch {}
+    }
+  }
   function snapshot() {
     let monitored = null;
     try { monitored = monitoredBenchmark()?.live || null; } catch { monitored = {status: 'unknown', phase: 'Monitor source unavailable'}; }
-    return {schema: 'helix.monitor.v1', instance, version: '1.0.1', status: closing ? 'stopping' : 'online', started,
+    return {schema: 'helix.monitor.v1', instance, version: '2.4.0', status: closing ? 'stopping' : 'online', started,
       monitored_benchmark: monitored,
+      telemetry: getLiveTelemetry(),
       rtk: rtk.status, model_state: currentModelState(),
       core: core.child ? 'online' : 'idle', memory: {status: 'deterministic', notes: memory.count(), claude_bridge: !!claudeFile(),
         inherited: fs.existsSync(bridgeConfig) && !!JSON.parse(fs.readFileSync(bridgeConfig)).inheritance, legacy_worker_required: false},
@@ -213,10 +237,21 @@ export async function createService({directory, port = 0, upstream = process.env
       try { claudeMemRead(claudeFile(), 'projects'); bridge = {...bridge, status: 'ok', detail: snapshot().memory.inherited ? 'Verified inherited database; read-only, legacy worker not required' : 'Read-only schema check passed', remedy: null}; }
       catch { bridge = {...bridge, status: 'error', detail: 'Configured database is unavailable or unsupported', remedy: 'Reconnect the intended local database; no worker or model is started.'}; }
     }
+    const telemetry = getLiveTelemetry();
+    const telemetryCheck = telemetry && !telemetry.error
+      ? {
+          id: 'telemetry',
+          label: 'Token & tool telemetry',
+          status: 'ok',
+          detail: `${telemetry.tokenSteps.count} audited steps (${telemetry.tokenSteps.avgCacheHitPercent}% cache hit); ${telemetry.toolSavings.count} Lean Switch events (${telemetry.combinedEffectiveSavingsPercent}% effective savings)`,
+          remedy: null
+        }
+      : {id: 'telemetry', label: 'Token & tool telemetry', status: 'warning', detail: 'Telemetry ledger unavailable', remedy: 'Verify ~/.helix/memory.sqlite permissions.'};
     return {checked_at: Date.now(), model_calls: 0, checks: [
       {id: 'service', label: 'Local service', status: 'ok', detail: 'Owner-private loopback capability is active', remedy: null},
       {id: 'core', label: 'Goal and evidence core', status: core.child ? 'ok' : 'warning', detail: core.child ? 'MCP core online' : 'Core starts on the first MCP operation', remedy: 'Restart core only if no operations are active.'},
       {id: 'memory', label: 'HELIX memory', status: 'ok', detail: `${memory.count()} literal notes; SQLite, no background model`, remedy: null}, bridge,
+      telemetryCheck,
       {id: 'rtk', label: 'RTK', status: rtk.status.available && rtk.status.telemetry_confirmed_off ? 'ok' : 'warning', detail: rtk.status.available ? `Version ${rtk.status.version}; archive-first filtering` : 'RTK executable unavailable; native evidence remains usable', remedy: rtk.status.telemetry_confirmed_off ? null : 'Install RTK and disable its telemetry before using private log filtering.'},
       {id: 'model', label: 'Model visibility', status: currentModelState().observed ? 'ok' : 'warning',
         detail: nativeActivity.scope ? currentModelState().detail : proxy ? 'Configured OpenAI HTTP stream is observable' : 'No native chat or provider stream connected',
@@ -239,8 +274,9 @@ export async function createService({directory, port = 0, upstream = process.env
         finally { active.delete(id); }
         return;
       }
-      if (req.method === 'GET' && req.url === '/health') return json(res, 200, {instance, version: '1.0.1', status: 'online'});
+      if (req.method === 'GET' && req.url === '/health') return json(res, 200, {instance, version: '2.4.0', status: 'online'});
       if (req.method === 'GET' && req.url === '/snapshot') return json(res, 200, snapshot());
+      if (req.method === 'GET' && req.url === '/telemetry') return json(res, 200, getLiveTelemetry() || {error: 'unavailable'});
       if (req.method === 'POST' && req.url === '/model/native') {
         const scope = nativeActivityScope(await body(req, 1024));
         privateJSON(activityConfig, scope); nativeActivity.bind(scope);

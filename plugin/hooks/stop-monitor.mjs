@@ -1,13 +1,22 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { fileURLToPath } from 'node:url';
+
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const candidateSrcDirs = [
+  path.resolve(currentDir, '../src'),
+  path.resolve(currentDir, '../../src')
+];
+const srcDir = candidateSrcDirs.find(d => fs.existsSync(path.join(d, 'helix2-token-monitor.mjs'))) || candidateSrcDirs[0];
 
 /**
  * Helix Stop/Turn Completion Hook
- * 
- * Automatically audits token usage and updates prompt cache in the background:
+ *
+ * Automatically audits real token usage and shapes persisted disk transcripts:
  * 1. Records step token metrics into local SQLite token ledger with zero LLM calls.
- * 2. Runs fast auto-compaction and chunk synchronization if threshold reached.
- * 3. Completes in < 3ms with zero cost.
+ * 2. Runs fast auto-compaction and chunk synchronization if disk threshold reached.
  */
 async function main() {
   const chunks = [];
@@ -25,8 +34,7 @@ async function main() {
   }
 
   const conversationId = input.conversationId || input.conversation_id || process.env.CONVERSATION_ID || process.env.ANTIGRAVITY_CONVERSATION_ID || 'default';
-  
-  // Robust transcript path resolution
+
   const brainDir = path.join(os.homedir(), '.gemini/antigravity/brain');
   let transcriptPath = input.transcriptPath || input.transcript_path;
   if (!transcriptPath && conversationId && conversationId !== 'default') {
@@ -36,7 +44,8 @@ async function main() {
   if (!transcriptPath && fs.existsSync(brainDir)) {
     try {
       const convs = fs.readdirSync(brainDir).filter(c => !c.startsWith('.'));
-      let newest = null, newestMtime = 0;
+      let newest = null;
+      let newestMtime = 0;
       for (const conv of convs) {
         const cand = path.join(brainDir, conv, '.system_generated/logs/transcript.jsonl');
         if (fs.existsSync(cand)) {
@@ -51,25 +60,33 @@ async function main() {
   if (transcriptPath && fs.existsSync(transcriptPath)) {
     // 1. Record step metrics into zero-cost offline SQLite token ledger
     try {
-      const { Helix2TokenMonitor } = await import('/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/src/helix2-token-monitor.mjs');
+      const { Helix2TokenMonitor } = await import(path.join(srcDir, 'helix2-token-monitor.mjs'));
       const monitor = new Helix2TokenMonitor();
-      monitor.recordStepMetrics({
-        transcriptPath,
-        conversationId
-      });
+      try {
+        monitor.recordStepMetrics({
+          transcriptPath,
+          conversationId,
+          modelName: input.modelName || null
+        });
+      } finally {
+        monitor.close();
+      }
     } catch {}
 
-    // 2. Automated transcript compaction & prompt-cache chunk sync (<15ms synchronous)
+    // 2. Automated disk transcript compaction & chunk sync (conservative thresholds)
     try {
-      const { Helix2TranscriptShaper } = await import('/Users/mert/.gemini/antigravity/scratch/HELIX-1.0/src/helix2-transcript-shaper.mjs');
-      const shaper = new Helix2TranscriptShaper({ maxUncompactedBytes: 40 * 1024, retainRecentSteps: 4, archiveThresholdLines: 15 });
+      const { Helix2TranscriptShaper } = await import(path.join(srcDir, 'helix2-transcript-shaper.mjs'));
+      const shaper = new Helix2TranscriptShaper({
+        maxUncompactedBytes: 64 * 1024,
+        retainRecentSteps: 6,
+        archiveThresholdLines: 20
+      });
       if (shaper.needsShaping(transcriptPath)) {
         shaper.shapeTranscript({ transcriptPath });
       }
     } catch {}
   }
 
-  // Antigravity Stop contract: allow normal termination or continuation
   process.stdout.write(JSON.stringify({ decision: 'allow' }));
 }
 

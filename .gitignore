@@ -12,7 +12,9 @@ experiments/
 *.db*
 *.log
 *.jsonl
-!benchmarks/**/*.jsonl
+!benchmarks/helix2-empirical-ledger.jsonl
+!benchmarks/helix2.0-empirical-ledger.jsonl
+bin/pre_tool_use
 test-results/
 .DS_Store
 coverage/

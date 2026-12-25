@@ -1,16 +1,26 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
+
+function makeSemanticOneLiner(rawText) {
+  if (!rawText || typeof rawText !== 'string') return '[helix:raw]';
+  if (rawText.includes('[helix:raw]')) return rawText;
+  const firstLine = rawText
+    .split('\n')
+    .map(l => l.trim())
+    .find(l => l.length > 0 && !l.startsWith('Created At:') && !l.startsWith('Completed At:') && !l.startsWith('A pre-tool hook changed'));
+  if (!firstLine) return '[helix:raw]';
+  const clipped = firstLine.replace(/\s+/g, ' ').slice(0, 95);
+  return `${clipped} [helix:raw]`;
+}
 
 /**
  * Helix Transcript Shaper
- * 
+ *
  * Automatically flattens O(N^2) conversation transcript growth into an O(1) bounded baseline:
  * 1. Ensures transcript_full.jsonl contains 100% of raw records so ZERO data is ever lost.
- * 2. In transcript.jsonl, older tool outputs (older than the last retainRecentSteps) are folded
- *    into compact previews with "truncated_fields": ["content"], matching Antigravity's native schema.
- * 3. Cuts the IDE sliding context window from 244,000 tokens down to < 20,000 tokens.
- * 4. Runs atomically in < 25ms.
+ * 2. In transcript.jsonl, older tool outputs (older than retainRecentSteps) are folded
+ *    into compact semantic 1-line anchors (`<summary> [helix:raw]`) with "truncated_fields": ["content"].
+ * 3. Synchronizes 100KB chunks/transcript/ files to purge orphaned historical cache chunks.
  */
 export class Helix2TranscriptShaper {
   constructor({ maxUncompactedBytes = 30 * 1024, retainRecentSteps = 3, archiveThresholdLines = 10, batchDeltaBytes = 16 * 1024 } = {}) {
@@ -20,29 +30,20 @@ export class Helix2TranscriptShaper {
     this.batchDeltaBytes = batchDeltaBytes;
   }
 
-  /**
-   * Fast check if transcript needs shaping.
-   * Leverages Batch-Stable Compaction Windows: Keeps history prefix 100% byte-stable
-   * across consecutive turns until accumulated delta exceeds batchDeltaBytes (32KB).
-   * This guarantees >95% prompt cache read hits across turns.
-   */
   needsShaping(transcriptPath) {
     try {
       if (!fs.existsSync(transcriptPath)) return false;
       const stat = fs.statSync(transcriptPath);
-      // Hard ceiling: if file exceeds 80KB uncompacted, shape immediately
       if (stat.size > this.maxUncompactedBytes) return true;
 
       const lastCheckFile = `${transcriptPath}.last_shaped_size`;
       if (fs.existsSync(lastCheckFile)) {
         const lastSize = parseInt(fs.readFileSync(lastCheckFile, 'utf8').trim(), 10) || 0;
-        // Batch-stable window: Keep transcript append-only until delta exceeds batchDeltaBytes
         if (stat.size - lastSize > this.batchDeltaBytes) return true;
-      } else if (stat.size > 60 * 1024) {
+      } else if (stat.size > 48 * 1024) {
         return true;
       }
 
-      // Also check if chunks/transcript has orphaned chunks
       const chunkDir = path.join(path.dirname(transcriptPath), 'chunks', 'transcript');
       if (fs.existsSync(chunkDir)) {
         const chunkFiles = fs.readdirSync(chunkDir).filter(f => f.endsWith('.jsonl'));
@@ -55,10 +56,6 @@ export class Helix2TranscriptShaper {
     }
   }
 
-  /**
-   * Synchronize 100KB transcript chunks in chunks/transcript/ with the shaped transcript.
-   * Eliminates prompt-cache bloat from orphaned historical chunks.
-   */
   syncChunks({ transcriptPath }) {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       return { status: 'no_transcript' };
@@ -70,7 +67,7 @@ export class Helix2TranscriptShaper {
 
     try {
       const content = fs.readFileSync(transcriptPath);
-      const CHUNK_SIZE = 102400; // Exact chunk size used by Antigravity language_server
+      const CHUNK_SIZE = 102400;
       const totalChunks = Math.ceil(content.length / CHUNK_SIZE) || 1;
 
       for (let i = 0; i < totalChunks; i++) {
@@ -100,17 +97,13 @@ export class Helix2TranscriptShaper {
     }
   }
 
-  /**
-   * Shape transcript.jsonl in-place safely (synchronous, <15ms execution).
-   */
   shapeTranscript({ transcriptPath, fullTranscriptPath, retainRecentSteps = this.retainRecentSteps, archiveHistoricalTasks = null }) {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       return { status: 'no_transcript' };
     }
 
     const fullPath = fullTranscriptPath || transcriptPath.replace(/transcript\.jsonl$/, 'transcript_full.jsonl');
-    
-    // Ensure full transcript exists and has raw backup
+
     if (!fs.existsSync(fullPath)) {
       try {
         fs.copyFileSync(transcriptPath, fullPath);
@@ -122,18 +115,15 @@ export class Helix2TranscriptShaper {
     const statBefore = fs.statSync(transcriptPath);
     const tmpPath = `${transcriptPath}.${Date.now()}.tmp`;
 
-    // 1. First pass: read lines into memory or count lines
     const rawLines = fs.readFileSync(transcriptPath, 'utf8').trim().split('\n');
     const totalLines = rawLines.length;
     if (totalLines <= retainRecentSteps) {
       return { status: 'too_few_lines', lines: totalLines };
     }
 
-    // 2. Also ensure transcript_full.jsonl is synced with any lines in transcript.jsonl
     try {
       const fullStat = fs.statSync(fullPath);
       if (fullStat.size < statBefore.size) {
-        // Full transcript is smaller; append missing lines from rawLines
         const fullContent = fs.readFileSync(fullPath, 'utf8').trim().split('\n');
         if (fullContent.length < totalLines) {
           const missing = rawLines.slice(fullContent.length);
@@ -146,7 +136,6 @@ export class Helix2TranscriptShaper {
       ? archiveHistoricalTasks
       : totalLines > this.archiveThresholdLines;
 
-    // 3. Second pass: shape older lines
     const cutoffIndex = totalLines - retainRecentSteps;
     const outputLines = [];
     let shapedCount = 0;
@@ -167,7 +156,6 @@ export class Helix2TranscriptShaper {
           }));
           pendingGenericCount = 0;
         }
-        // Keep recent turns clean and full detail
         let sanitizedLine = line;
         if (sanitizedLine.includes('A pre-tool hook changed the arguments')) {
           sanitizedLine = sanitizedLine.replace(/A pre-tool hook changed the arguments of this tool call before it ran\. Changed: [^\n]+\\n/g, '');
@@ -180,7 +168,6 @@ export class Helix2TranscriptShaper {
         const item = JSON.parse(line);
         let modified = false;
 
-        // Strip internal token metrics from historical steps (full metrics retained in transcript_full)
         if (item.input_tokens !== undefined || item.cache_read_tokens !== undefined || item.output_tokens !== undefined) {
           delete item.input_tokens;
           delete item.cache_read_tokens;
@@ -229,9 +216,8 @@ export class Helix2TranscriptShaper {
         }
 
         if (shouldArchive) {
-          // In milestone archiving mode, fold intermediate tool executions, old checkpoints and historical responses
           if (item.type === 'GENERIC' || item.type === 'EPHEMERAL_MESSAGE' || item.type === 'SYSTEM_MESSAGE' || item.type === 'CHECKPOINT' || item.type === 'PLANNER_RESPONSE') {
-            const countMatch = typeof item.content === 'string' ? item.content.match(/Sealed (\d+) historical/) : null;
+            const countMatch = typeof item.content === 'string' ? item.content.match(/Sealed (\d+) (?:historical|steps)/) : null;
             pendingGenericCount += countMatch ? parseInt(countMatch[1], 10) : 1;
             lastGenericIndex = item.step_index || i;
             shapedCount++;
@@ -239,11 +225,16 @@ export class Helix2TranscriptShaper {
           }
         }
 
-        // Standard line-by-line shaping for smaller transcripts or non-archival mode
         if (item.type === 'GENERIC' && item.content) {
-          let contentStr = typeof item.content === 'string' ? item.content : JSON.stringify(item.content);
-          if (contentStr.length > 20 || contentStr.includes('[helix:raw]')) {
-            item.content = '[helix:raw]';
+          const contentStr = typeof item.content === 'string' ? item.content : JSON.stringify(item.content);
+          if (contentStr.length > 120 && !contentStr.includes('[helix:raw]')) {
+            item.content = makeSemanticOneLiner(contentStr);
+            const tf = new Set(item.truncated_fields || []);
+            tf.add('content');
+            item.truncated_fields = Array.from(tf);
+            modified = true;
+          } else if (contentStr.length > 20 && contentStr.length <= 120 && !contentStr.includes('[helix:raw]')) {
+            item.content = `${contentStr.replace(/\s+/g, ' ').trim()} [helix:raw]`;
             const tf = new Set(item.truncated_fields || []);
             tf.add('content');
             item.truncated_fields = Array.from(tf);
@@ -251,21 +242,22 @@ export class Helix2TranscriptShaper {
           }
         } else if (item.type === 'PLANNER_RESPONSE') {
           const tf = new Set(item.truncated_fields || []);
-          // Truncate older thinking blocks
           if (item.thinking) {
             item.thinking = '...';
             tf.add('thinking');
             modified = true;
           }
-          // Truncate older response markdown
           if (item.content && typeof item.content === 'string') {
-            if (item.content.length > 20 || item.content.includes('[helix:raw]')) {
+            if (item.content.length > 110 && !item.content.includes('[helix:raw]')) {
+              item.content = makeSemanticOneLiner(item.content);
+              tf.add('content');
+              modified = true;
+            } else if (item.content.length > 20 && !item.content.includes('[helix:raw]')) {
               item.content = '[helix:raw]';
               tf.add('content');
               modified = true;
             }
           }
-          // Historical tool calls only need tool name; full arguments in transcript_full
           if (item.tool_calls && Array.isArray(item.tool_calls)) {
             let tcModified = false;
             item.tool_calls = item.tool_calls.map(tc => {
@@ -282,7 +274,7 @@ export class Helix2TranscriptShaper {
           }
         } else if ((item.type === 'SYSTEM_MESSAGE' || item.type === 'EPHEMERAL_MESSAGE' || item.type === 'CHECKPOINT') && item.content) {
           const contentStr = typeof item.content === 'string' ? item.content : JSON.stringify(item.content);
-          if (contentStr.length > 20 || contentStr.includes('[helix:raw]')) {
+          if (contentStr.length > 20 && !contentStr.includes('[helix:raw]')) {
             item.content = '[helix:raw]';
             const tf = new Set(item.truncated_fields || []);
             tf.add('content');
@@ -302,7 +294,6 @@ export class Helix2TranscriptShaper {
       }
     }
 
-    // 4. Atomically write shaped transcript
     fs.writeFileSync(tmpPath, outputLines.join('\n') + '\n', { mode: 0o600 });
     fs.renameSync(tmpPath, transcriptPath);
 
@@ -311,9 +302,7 @@ export class Helix2TranscriptShaper {
       fs.writeFileSync(`${transcriptPath}.last_shaped_size`, String(statAfter.size), { mode: 0o600 });
     } catch {}
 
-    // 5. Synchronize prompt cache chunks
     const chunkSync = this.syncChunks({ transcriptPath });
-
     const savedBytes = Math.max(0, statBefore.size - statAfter.size);
 
     return {

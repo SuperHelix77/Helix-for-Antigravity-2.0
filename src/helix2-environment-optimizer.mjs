@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { STATE_DIR } from './paths.mjs';
 
 const HOME = os.homedir();
 const CONFIG_JSON = path.join(HOME, '.gemini/config/config.json');
@@ -84,8 +85,22 @@ export class Helix2EnvironmentOptimizer {
    * don't leak 47 skill summaries and megabytes of schemas into prompt turns.
    */
   optimizePlugins({
-    keepActive = ['helix', 'chrome-devtools-plugin', 'modern-web-guidance-plugin', 'google-antigravity-sdk', 'caveman']
+    keepActive = null
   } = {}) {
+    if (!keepActive) {
+      try {
+        const cfgPath = path.join(STATE_DIR, 'config.json');
+        if (fs.existsSync(cfgPath)) {
+          const hCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          if (Array.isArray(hCfg?.alwaysActivePlugins) && hCfg.alwaysActivePlugins.length > 0) {
+            keepActive = hCfg.alwaysActivePlugins;
+          }
+        }
+      } catch {}
+    }
+    if (!keepActive) {
+      keepActive = ['helix', 'chrome-devtools-plugin', 'modern-web-guidance-plugin', 'google-antigravity-sdk', 'caveman'];
+    }
     if (!fs.existsSync(this.configJson)) return { status: 'no_config_json' };
 
     let config = {};

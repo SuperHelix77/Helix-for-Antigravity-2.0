@@ -8,7 +8,8 @@ const findings = [], sources = [];
 for (const file of [...new Set(files)].sort()) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink()) { findings.push(`${file}: not a regular release file`); continue; }
-  if (/(?:^|\/)(?:auth\.json|endpoint\.json|monitor\.json|config\.toml|\.env(?:\..*)?|id_rsa|credentials[^/]*)$|\.(?:sqlite[0-9]*|db|log|jsonl)(?:-|$)/i.test(file)) findings.push(`${file}: prohibited private artifact name`);
+  const isPublishedBenchmarkLedger = /^benchmarks\/helix2(?:\.0)?-empirical-ledger\.jsonl$/.test(file);
+  if (!isPublishedBenchmarkLedger && /(?:^|\/)(?:auth\.json|endpoint\.json|monitor\.json|config\.toml|\.env(?:\..*)?|id_rsa|credentials[^/]*)$|\.(?:sqlite[0-9]*|db|log|jsonl)(?:-|$)/i.test(file)) findings.push(`${file}: prohibited private artifact name`);
   const bytes = fs.readFileSync(file);
   sources.push({file, sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length});
   if (/\.(?:png|woff2?|ico|icns)$/.test(file)) continue;

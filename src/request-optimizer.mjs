@@ -20,10 +20,12 @@ export class RequestOptimizer {
   }
   shape(payload, {session, provider = 'openai', signal} = {}) {
     const isSupportedProvider = ['openai', 'gemini', 'antigravity'].includes(provider);
-    const isSupportedModel = /^gpt-[a-zA-Z0-9._-]+$/.test(payload?.model || '') ||
-      /^gemini-[a-zA-Z0-9._-]+$/.test(payload?.model || '') ||
-      /^claude-[a-zA-Z0-9._-]+$/.test(payload?.model || '') ||
-      payload?.model === 'antigravity';
+    const modelName = payload?.model || '';
+    const isSupportedModel = /^gpt-[a-zA-Z0-9._-]+$/.test(modelName) ||
+      /^gemini-[a-zA-Z0-9._-]+$/i.test(modelName) ||
+      /^claude-[a-zA-Z0-9._-]+$/i.test(modelName) ||
+      /^o[134](?:-[a-zA-Z0-9._-]+)?$/i.test(modelName) ||
+      /^(?:antigravity|orchestrator|neon)\b/i.test(modelName);
     if (!isSupportedProvider || !isSupportedModel ||
         typeof session !== 'string' || !session || session.length > 512 || !Array.isArray(payload.input) ||
         !Array.isArray(payload.tools) || payload.tools.length === 0) return {payload, stats: {enabled: false}};

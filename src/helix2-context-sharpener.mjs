@@ -9,9 +9,6 @@ import { Helix2SpeculativePreAnalyzer } from './helix2-speculative-pre-analyzer.
 import { redactContextText } from './compaction-checkpoint.mjs';
 import { STATE_DIR } from './paths.mjs';
 
-const CACHE_DIR = path.join(STATE_DIR, 'cache');
-try { fs.mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 }); } catch {}
-
 const STATIC_PROTOCOL_HEADER = Object.freeze([
   `[HELIX 2.0 PROTOCOL ACTIVATED - ZERO-BLOAT EPHEMERAL CONTEXT]`,
   `• Execution: STRICT 1-FLOW: Max 1-2 invocations per turn. Group inspection, edits, and verification into a single parallel compound step.`,
@@ -19,16 +16,25 @@ const STATIC_PROTOCOL_HEADER = Object.freeze([
   `• Reasoning: [S] (State) → [T] (Target) → [A] (Action). Use logic operators (→ implies, ⊨ verifies, ¬ not, Δ diff). Omit narrative filler.`
 ]);
 
-/**
- * Helix Context Sharpener
- * 
- * 1. Automatically extracts and evacuates intermediate tool output / settled facts
- *    into deterministic SQLite memory (~/.helix/memory.sqlite).
- * 2. Deterministically retrieves only the most relevant memories for the current prompt.
- * 3. Inlines AST loci with 100% precision.
- * 4. Automatically intercepts newly installed plugins, skills, and MCP servers to keep them lazy.
- * 5. Injects context as an ephemeral message so that transcript.jsonl NEVER bloats.
- */
+const MEMORY_STOP_WORDS = new Set([
+  'what', 'when', 'where', 'which', 'make', 'sure', 'this', 'that', 'with', 'from',
+  'have', 'been', 'want', 'need', 'also', 'look', 'your', 'about', 'these', 'those',
+  'attack', 'automatic', 'cost', 'near', 'nothing', 'plus', 'please', 'working',
+  'goal', 'mode', 'progress', 'status', 'update', 'chats', 'chat', 'turns', 'turn',
+  'work', 'more', 'less', 'coding', 'code', 'session', 'sessions', 'target', 'workflow',
+  'optimize', 'optimizing', 'audit', 'hostile', 'bulletproof', 'bullet', 'proof',
+  'implementation', 'implement', 'hypothesis', 'hardening', 'field', 'testing',
+  'continue', 'until', 'left', 'there', 'here', 'them', 'they', 'their', 'ours',
+  'same', 'stay', 'full', 'fresh', 'hits', 'cache', 'caching', 'retrieval', 'memory',
+  'information', 'streaming', 'through', 'output', 'input', 'efficent', 'efficient',
+  'directive', 'decision', 'settled', 'milestone', 'sealed', 'steps', 'step', 'even'
+]);
+
+function extractDomainTokens(text) {
+  const raw = (text || '').toLowerCase().match(/\b[a-z_][a-z0-9_-]{3,}\b/g) || [];
+  return [...new Set(raw.filter(w => !MEMORY_STOP_WORDS.has(w)))];
+}
+
 export class Helix2ContextSharpener {
   constructor({ memory, stateDir = STATE_DIR, lazyManager, preAnalyzer, transcriptShaper } = {}) {
     this.memory = memory || new DeterministicMemory(stateDir);
@@ -36,13 +42,10 @@ export class Helix2ContextSharpener {
     this.cacheDir = path.join(stateDir, 'cache');
     try { fs.mkdirSync(this.cacheDir, { recursive: true, mode: 0o700 }); } catch {}
     this.lazyManager = lazyManager || new Helix2LazyManager();
-    this.preAnalyzer = preAnalyzer || new Helix2SpeculativePreAnalyzer();
+    this.preAnalyzer = preAnalyzer || new Helix2SpeculativePreAnalyzer({ maxDiffLines: 14, stateDir });
     this.transcriptShaper = transcriptShaper || new Helix2TranscriptShaper({ maxUncompactedBytes: 20 * 1024, retainRecentSteps: 3, archiveThresholdLines: 12 });
   }
 
-  /**
-   * Evacuate completed, verbose steps into SQLite memory.
-   */
   evacuateStaleContext({ transcriptPath, workspaceDir, conversationId }) {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) return 0;
 
@@ -70,21 +73,21 @@ export class Helix2ContextSharpener {
     if (lines.length <= lastStep) return 0;
 
     let evacuatedCount = 0;
-    // Process new lines from lastStep up to the second-to-last (leave the very latest active turn alone)
     const scanEnd = Math.max(0, lines.length - 1);
     for (let i = lastStep; i < scanEnd; i++) {
       try {
         const item = JSON.parse(lines[i]);
         const stepIdx = item.step_index ?? i;
 
-        // Evacuate user directives into memory: strictly filter to architectural requirements and decisions
         if (item.type === 'USER_INPUT' && item.content && typeof item.content === 'string') {
           const reqMatch = item.content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
           const req = (reqMatch ? reqMatch[1] : item.content).trim();
+          const wordCount = req.split(/\s+/).filter(Boolean).length;
           const isQuestion = req.includes('?') || /^(?:what|why|how|when|where|who|is|are|can|could|would|should|did|do|does)\b/i.test(req);
+          const isConversationalFragment = /^(?:and\s+|also\s+|even\s+more|ok\b|yes\b|continue\b)/i.test(req);
           const isArchitecturalDirective = /^(?:RULE|INVARIANT|PROTOCOL|DECISION|CONSTRAINT|REQUIREMENT):/i.test(req) ||
-            (/\b(?:must|always|never|strictly|protocol|architect|rule|constraint|invariant|quota|limit|governor|optimize|speed|latency)\b/i.test(req) && !isQuestion);
-          if (isArchitecturalDirective && req.length >= 10 && req.length < 250) {
+            (/\b(?:must|always|never|strictly|protocol|architect|rule|constraint|invariant|quota|limit|governor|optimize|speed|latency)\b/i.test(req) && !isQuestion && !isConversationalFragment);
+          if (isArchitecturalDirective && wordCount >= 6 && req.length >= 24 && req.length < 250) {
             const sanitizedReq = redactContextText(req);
             try {
               this.memory.put({
@@ -99,7 +102,6 @@ export class Helix2ContextSharpener {
           }
         }
 
-        // Evacuate only verified task conclusions and milestones, not mechanical tool invocations
         if (item.type === 'CHECKPOINT' && item.content && typeof item.content === 'string') {
           const match = item.content.match(/Sealed (\d+) steps/);
           if (match) {
@@ -125,10 +127,6 @@ export class Helix2ContextSharpener {
     return evacuatedCount;
   }
 
-  /**
-   * Deterministically retrieve relevant memory items matching the current user prompt.
-   * Near-zero token footprint: max 2 items, telegraphic 1-liners.
-   */
   retrieveSharpContext({ workspaceDir, conversationId, userPrompt, limit = 2 }) {
     if (!userPrompt || typeof userPrompt !== 'string') return '';
     const home = os.homedir();
@@ -136,42 +134,43 @@ export class Helix2ContextSharpener {
     const project = (!isGenericDir && fs.existsSync(workspaceDir))
       ? path.basename(workspaceDir)
       : (conversationId ? `session-${conversationId.slice(0, 16)}` : 'default');
-    
-    // Search scope: current project, helix, and global directives
+
     const projects = [project];
     if (project !== 'helix') projects.push('helix');
     if (project !== 'global') projects.push('global');
-    
-    // Extract domain search terms (words >= 4 chars, strictly excluding conversational stop words)
-    const words = userPrompt.match(/\b[a-zA-Z_][a-zA-Z0-9_-]{3,}\b/g) || [];
-    const stopWords = new Set([
-      'what', 'when', 'where', 'which', 'make', 'sure', 'this', 'that', 'with', 'from',
-      'have', 'been', 'want', 'need', 'also', 'look', 'your', 'about', 'these', 'those',
-      'attack', 'automatic', 'cost', 'near', 'nothing', 'plus', 'please', 'working',
-      'goal', 'mode', 'progress', 'status', 'update', 'chats', 'chat', 'turns', 'turn',
-      'work', 'more', 'less', 'coding', 'code', 'session', 'sessions', 'target', 'workflow',
-      'optimize', 'optimizing', 'audit', 'hostile', 'bulletproof', 'bullet', 'proof',
-      'implementation', 'implement', 'hypothesis', 'hardening', 'field', 'testing',
-      'continue', 'until', 'left', 'there', 'here', 'them', 'they', 'their', 'ours',
-      'same', 'stay', 'full', 'fresh', 'hits', 'cache', 'caching', 'retrieval', 'memory',
-      'information', 'streaming', 'through', 'output', 'input', 'efficent', 'efficient',
-      'directive', 'decision', 'settled', 'milestone', 'sealed', 'steps', 'step'
-    ]);
-    const queryTerms = words.filter(w => !stopWords.has(w.toLowerCase())).slice(0, 6);
-    
-    // High-precision entity gate: Only search memory if prompt mentions a code symbol,
-    // class, function, filename, error code, or at least 2 distinct technical terms
+
+    const promptTokens = extractDomainTokens(userPrompt);
+    const queryTerms = promptTokens.slice(0, 6);
+
     const hasCodeEntity = /\b([A-Z][a-zA-Z0-9]+[A-Z0-9][a-zA-Z0-9]*|[a-z0-9]+_[a-z0-9_]+|[a-zA-Z0-9_/\\-]+\.[a-z0-9]{2,4}|[A-Z]{1,4}[-_]?[0-9]{2,5})\b/.test(userPrompt);
     if (!hasCodeEntity && queryTerms.length < 2) return '';
     if (queryTerms.length === 0 || (userPrompt.trim().length < 20 && queryTerms.length < 2)) return '';
     const query = queryTerms.join(' ');
+    const promptTokenSet = new Set(promptTokens);
 
     try {
-      const results = this.memory.search({ project: projects, query, limit, expand: false });
+      const results = this.memory.search({ project: projects, query, limit: limit + 2, expand: false });
       if (!results || results.length === 0) return '';
 
-      // Near-zero token format: single compact line per item with de-duplicated body (<20 tok)
-      const items = results.map(r => {
+      // Echo-suppression & minimum-substance gate: skip notes that merely echo the current prompt or are <5-word fragments
+      const highSignal = results.filter(r => {
+        const fullNote = `${(r.title || '').replace(/^Directive:\s*/i, '')} ${r.body || ''}`.trim();
+        const words = fullNote.split(/\s+/).filter(Boolean);
+        if (words.length < 5) return false;
+        const noteTokens = extractDomainTokens(fullNote);
+        if (noteTokens.length === 0) return false;
+        let inPrompt = 0;
+        for (const nt of noteTokens) {
+          if (promptTokenSet.has(nt)) inPrompt++;
+        }
+        // If >=85% of the note's domain tokens are already inside userPrompt, it adds zero new information
+        if (noteTokens.length <= 4 && (inPrompt / noteTokens.length) >= 0.85) return false;
+        return true;
+      }).slice(0, limit);
+
+      if (highSignal.length === 0) return '';
+
+      const items = highSignal.map(r => {
         const cleanTitle = r.title.replace(/^Directive:\s*/i, '').slice(0, 45).trim();
         const cleanBody = r.body.replace(/\n+/g, ' ').slice(0, 55).trim();
         const text = cleanBody.toLowerCase().includes(cleanTitle.toLowerCase()) ? cleanBody : `${cleanTitle}: ${cleanBody}`;
@@ -183,19 +182,13 @@ export class Helix2ContextSharpener {
     }
   }
 
-  /**
-   * Automatically classify task complexity to allocate dynamic reasoning effort.
-   * Prevents burning 5,000+ reasoning tokens on trivial lookups, queries, or single-line fixes.
-   */
-  classifyTaskComplexity({ userPrompt = '', astSnippet = '', specSnippet = '' }) {
-    // Strip XML tags and metadata to get the actual user request text
+  classifyTaskComplexity({ userPrompt = '', astSnippet = '' }) {
     const cleanPrompt = (userPrompt || '')
       .replace(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i, '$1')
       .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
       .toLowerCase()
       .trim();
 
-    // 1. Surgical tier: Exact symbol locus is pre-resolved (~1,000 tokens)
     if (astSnippet && astSnippet.includes('[HELIX UNIVERSAL 100% AST TARGET]')) {
       return {
         tier: 'SURGICAL',
@@ -203,7 +196,6 @@ export class Helix2ContextSharpener {
       };
     }
 
-    // 2. Heavy Architectural Tier: Explicitly requested complex overhaul (Full capacity)
     const isHeavyArchitecture = /\b(?:refactor|architect|redesign|migrate|migration|overhaul|system\s+design|rearchitect)\b/i.test(cleanPrompt);
     if (isHeavyArchitecture) {
       return {
@@ -212,18 +204,13 @@ export class Helix2ContextSharpener {
       };
     }
 
-    // 3. Default to MINIMAL (<500 thinking tokens): chat, feedback, status, fixes, reviews, queries
     return {
       tier: 'MINIMAL',
       guidance: `Adaptive Reasoning Budget: MINIMAL (<500 tokens). Focus on concise, direct action without deep exploratory deliberation.`
     };
   }
 
-  /**
-   * Build the complete ephemeral context for PreInvocation hook.
-   */
-  shapePreInvocation({ workspaceDir, transcriptPath, conversationId, latestUserPrompt }) {
-    // 0. Auto-sync lazy manager (scopes newly added plugins/MCPs, matches JIT skills)
+  shapePreInvocation({ workspaceDir, transcriptPath, conversationId, latestUserPrompt, includeStaticHeader = false }) {
     let jitContext = '';
     try {
       const syncResult = this.lazyManager.autoSync({ userPrompt: latestUserPrompt });
@@ -232,20 +219,9 @@ export class Helix2ContextSharpener {
       }
     } catch {}
 
-    // 1. Evacuate stale context to SQLite & auto-shape transcript (<15ms synchronous)
     this.evacuateStaleContext({ transcriptPath, workspaceDir, conversationId });
-    try {
-      if (transcriptPath && fs.existsSync(transcriptPath)) {
-        if (this.transcriptShaper.needsShaping(transcriptPath)) {
-          this.transcriptShaper.shapeTranscript({ transcriptPath });
-        }
-      }
-    } catch {}
-
-    // 2. Retrieve relevant sharp memory
     const memorySnippet = this.retrieveSharpContext({ workspaceDir, conversationId, userPrompt: latestUserPrompt });
 
-    // 3. Extract AST symbol locus with 100% precision
     let astSnippet = '';
     if (workspaceDir && latestUserPrompt) {
       try {
@@ -253,52 +229,38 @@ export class Helix2ContextSharpener {
       } catch {}
     }
 
-    // 4. Speculative Pre-Analysis (Working tree diff, prompt target symbols, and recent errors)
+    // Pass skipTargetSymbols=true when Universal AST already resolved the target so we NEVER inject duplicate code blocks
     let specSnippet = '';
     try {
       specSnippet = this.preAnalyzer.analyzeWorkspace({
         workspaceDir,
         userPrompt: latestUserPrompt,
-        transcriptPath
-      });
+        transcriptPath,
+        conversationId,
+        skipTargetSymbols: Boolean(astSnippet && astSnippet.trim())
+      }) || '';
     } catch {}
 
-    // Structure prompt for Maximum Prompt Cache Hit Rate:
-    // [1] Static Protocol Header & Invariants (100% byte-stable prefix across all turns)
-    // [2] Stable JIT Tools & Skills (stable per task type)
-    // [3] Dynamic Tail (Dynamic AST target locus, retrieved memory, speculative workspace delta)
-    const staticHeader = STATIC_PROTOCOL_HEADER;
-
-    const stableSections = [];
-    if (jitContext && jitContext.trim().length > 0) {
-      stableSections.push(jitContext.trim());
+    const sections = [];
+    if (includeStaticHeader) {
+      sections.push(...STATIC_PROTOCOL_HEADER);
     }
-
-    const dynamicTail = [];
+    if (jitContext && jitContext.trim().length > 0) {
+      sections.push(jitContext.trim());
+    }
     if (memorySnippet && memorySnippet.trim().length > 0) {
-      dynamicTail.push(memorySnippet.trim());
+      sections.push(memorySnippet.trim());
     }
     if (specSnippet && specSnippet.trim().length > 0) {
-      dynamicTail.push(specSnippet.trim());
+      sections.push(specSnippet.trim());
     }
     if (astSnippet && astSnippet.trim().length > 0) {
-      dynamicTail.push(astSnippet.trim());
-      dynamicTail.push(`CRITICAL EFFICIENCY DIRECTIVE: The exact target symbol has been pre-resolved above in [HELIX UNIVERSAL 100% AST TARGET]. Do NOT invoke read_file or grep to inspect it again. Formulate your minimal edit and invoke edit_file or a compound execution directly on Turn 1!`);
+      sections.push(astSnippet.trim());
+      sections.push(`Target symbol pre-resolved above in [HELIX UNIVERSAL 100% AST TARGET]; apply edit directly without re-reading.`);
     }
 
-    // 5. Automated Dynamic Reasoning Allocation (Adaptive Budget)
-    const complexity = this.classifyTaskComplexity({
-      userPrompt: latestUserPrompt,
-      astSnippet,
-      specSnippet
-    });
-    dynamicTail.push(complexity.guidance);
+    if (sections.length === 0) return null;
 
-    if (stableSections.length === 0 && dynamicTail.length === 0) return null;
-
-    const allSections = [...staticHeader, ...stableSections, ...dynamicTail];
-    const sharpContext = allSections.join('\n\n');
-
-    return sharpContext;
+    return sections.join('\n\n').trim();
   }
 }

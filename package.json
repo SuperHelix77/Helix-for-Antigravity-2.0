@@ -1,9 +1,9 @@
 {
   "name": "helix-for-antigravity",
-  "version": "2.0.0",
+  "version": "2.4.0",
   "private": true,
   "type": "module",
-  "description": "Helix for Antigravity - 2.0: Local evidence, deterministic memory, 100% AST inlining, Desktop App & CLI integration, 98.4% token reduction for coding agents",
+  "description": "Helix for Antigravity - 2.4: Sliding-window read overlap trimming, cross-command output dedup, cat AST skeletons, zero duplicate AST/git pre-analysis, echo-free memory, semantic transcript anchors, and 70% prefix diet",
   "license": "MIT",
   "author": "SuperHelix77",
   "engines": {
